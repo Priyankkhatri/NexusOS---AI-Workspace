@@ -1029,35 +1029,64 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
 }
 
 function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
-  const isApprovedDecision = payload.decision === 'ALLOW' || payload.state === 'APPROVED';
-  const decisionState: 'APPROVED' | 'DENIED' = isApprovedDecision ? 'APPROVED' : 'DENIED';
   const alreadyRecorded = getTerminalApprovalDecision(payload.promptId);
-
-  recordTerminalApprovalDecision({
-    promptId: payload.promptId,
-    taskId: payload.taskId,
-    decision: payload.decision,
-    state: decisionState,
-    receiptHash: payload.receiptHash,
-    decidedBy: payload.decidedBy,
-    userNotes: payload.userNotes,
-    recordedAt: getApprovalNow(),
-  });
-
   const app = state.approvals.find((a) => a.promptId === payload.promptId);
-  const wasAlreadyTerminal =
-    Boolean(alreadyRecorded) ||
-    (app !== undefined && (app.state === 'APPROVED' || app.state === 'DENIED'));
+  const appAlreadyTerminal =
+    app !== undefined && (app.state === 'APPROVED' || app.state === 'DENIED');
 
-  if (app) {
-    app.state = decisionState;
-    if (payload.receiptHash) {
-      app.receiptHash = payload.receiptHash;
+  const wasAlreadyTerminal = Boolean(alreadyRecorded) || appAlreadyTerminal;
+
+  let canonical: TerminalApprovalDecisionRecord;
+
+  if (alreadyRecorded) {
+    // First recorded terminal decision in ledger is canonical; do not overwrite with conflicting replay
+    canonical = alreadyRecorded;
+    if (app) {
+      app.state = canonical.state;
+      if (canonical.receiptHash) {
+        app.receiptHash = canonical.receiptHash;
+      }
+    }
+  } else if (app && appAlreadyTerminal) {
+    // Existing terminal REST/state record without ledger entry: preserve it and initialize ledger
+    const existingState = app.state as 'APPROVED' | 'DENIED';
+    const existingDecision: 'ALLOW' | 'DENY' = existingState === 'APPROVED' ? 'ALLOW' : 'DENY';
+    canonical = {
+      promptId: app.promptId,
+      taskId: app.taskId ?? payload.taskId,
+      decision: existingDecision,
+      state: existingState,
+      receiptHash: app.receiptHash,
+      recordedAt: getApprovalNow(),
+    };
+    recordTerminalApprovalDecision(canonical);
+  } else {
+    // First decision for a PENDING or unknown prompt
+    const isApprovedDecision = payload.decision === 'ALLOW' || payload.state === 'APPROVED';
+    const decisionState: 'APPROVED' | 'DENIED' = isApprovedDecision ? 'APPROVED' : 'DENIED';
+    canonical = {
+      promptId: payload.promptId,
+      taskId: payload.taskId ?? app?.taskId,
+      decision: payload.decision,
+      state: decisionState,
+      receiptHash: payload.receiptHash,
+      decidedBy: payload.decidedBy,
+      userNotes: payload.userNotes,
+      recordedAt: getApprovalNow(),
+    };
+    recordTerminalApprovalDecision(canonical);
+    if (app) {
+      app.state = canonical.state;
+      if (canonical.receiptHash) {
+        app.receiptHash = canonical.receiptHash;
+      }
     }
   }
   approvalExpiryManager.sync();
 
   if (typeof document === 'undefined') return;
+
+  const isApproved = canonical.state === 'APPROVED';
 
   const card = document.querySelector<HTMLElement>(
     `.approval-card[data-prompt-id="${payload.promptId}"]`,
@@ -1067,7 +1096,6 @@ function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
       btn.disabled = true;
     });
 
-    const isApproved = payload.decision === 'ALLOW' || payload.state === 'APPROVED';
     const badgeHtml = isApproved
       ? '<span class="status-badge status-badge--completed">✓ Approved</span>'
       : '<span class="status-badge status-badge--failed">✗ Denied</span>';
@@ -1088,16 +1116,16 @@ function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
 
     const detail = card.querySelector<HTMLElement>('.approval-card__detail');
     if (detail) {
-      if (payload.decidedBy && !detail.querySelector('.approval-decided-by')) {
+      if (canonical.decidedBy && !detail.querySelector('.approval-decided-by')) {
         detail.insertAdjacentHTML(
           'beforeend',
-          `<p class="approval-decided-by"><strong>Decided by:</strong><span class="decided-by-value"> ${sanitizeHTML(payload.decidedBy)}</span></p>`,
+          `<p class="approval-decided-by"><strong>Decided by:</strong><span class="decided-by-value"> ${sanitizeHTML(canonical.decidedBy)}</span></p>`,
         );
       }
-      if (payload.receiptHash && !detail.querySelector('.evidence-hash')) {
+      if (canonical.receiptHash && !detail.querySelector('.evidence-hash')) {
         detail.insertAdjacentHTML(
           'beforeend',
-          `<p><strong>Receipt Hash:</strong> <code class="evidence-hash">${sanitizeHTML(payload.receiptHash.substring(0, 16))}…</code></p>`,
+          `<p><strong>Receipt Hash:</strong> <code class="evidence-hash">${sanitizeHTML(canonical.receiptHash.substring(0, 16))}…</code></p>`,
         );
       }
     }
@@ -1112,12 +1140,13 @@ function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
     }
   }
 
-  // Phase 4C: Update open task modal if applicable
+  // Phase 4C: Update open task modal if applicable using canonical terminal decision
   if (
     state.openTaskId &&
-    (state.openTaskId === payload.taskId || (app && state.openTaskId === app.taskId))
+    (state.openTaskId === canonical.taskId ||
+      state.openTaskId === payload.taskId ||
+      (app && state.openTaskId === app.taskId))
   ) {
-    const isApproved = payload.decision === 'ALLOW' || payload.state === 'APPROVED';
     const badge = document.querySelector('#task-detail-content .status-badge');
     if (badge) {
       badge.className = isApproved

@@ -1081,4 +1081,176 @@ describe('Approval Expiry Contract Hardening', () => {
       assert.equal(isApprovalActionable(state.approvals[0]), true);
     });
   });
+
+  // ------------------------------------------------------------
+  // 6. Conflicting replay & canonical first terminal projection
+  // ------------------------------------------------------------
+  describe('Conflicting replay & canonical first terminal projection', () => {
+    it('first APPROVED event followed by conflicting DENIED event keeps ledger, state.approvals, receiptHash, card badge, and modal projection APPROVED', async () => {
+      const promptId = '12121212-1212-4121-8121-000000000001';
+      const taskId = 'task-conflict-allow';
+      const badge = mockDoc.getElementById('approval-badge')!;
+      badge.hidden = false;
+      badge.textContent = '1';
+
+      projectApprovalRequested(
+        {
+          promptId,
+          requestId: 'req-conflict-1',
+          taskId,
+          tenantId: 'tenant-1',
+          title: 'Conflict Test 1',
+          riskTier: 'HIGH',
+          actionIdentifier: 'action:deploy',
+          expiresAt: 1_700_000_090_000,
+        },
+        new Date(1_700_000_020_000).toISOString(),
+      );
+      assert.equal(badge.textContent, '2');
+
+      apiClient.getTask = async () => createSampleTask({ taskId, state: 'AWAITING_APPROVAL' });
+      await openTaskDetail(taskId);
+
+      // 1. First terminal decision: APPROVED
+      projectApprovalDecided({
+        promptId,
+        taskId,
+        decision: 'ALLOW',
+        state: 'APPROVED',
+        receiptHash: 'receipt-first-allow',
+        decidedBy: 'admin-1',
+      });
+      assert.equal(badge.textContent, '1');
+
+      // 2. Conflicting replay: DENIED
+      projectApprovalDecided({
+        promptId,
+        taskId,
+        decision: 'DENY',
+        state: 'DENIED',
+        receiptHash: 'receipt-conflicting-deny',
+        decidedBy: 'admin-2',
+      });
+
+      // Verify all projections remain APPROVED and badge did not decrement twice
+      assert.equal(badge.textContent, '1');
+      assert.equal(getTerminalApprovalDecision(promptId)?.state, 'APPROVED');
+      assert.equal(getTerminalApprovalDecision(promptId)?.receiptHash, 'receipt-first-allow');
+      assert.equal(state.approvals[0].state, 'APPROVED');
+      assert.equal(state.approvals[0].receiptHash, 'receipt-first-allow');
+
+      const card = mockDoc.querySelector(`.approval-card[data-prompt-id="${promptId}"]`);
+      assert.match(card?.querySelector('.status-badge')?.textContent ?? '', /Approved/);
+      assert.match(card?.querySelector('.evidence-hash')?.textContent ?? '', /receipt-first-al/);
+
+      const modalBadge = mockDoc.querySelector('#task-detail-content .status-badge');
+      assert.equal(modalBadge?.textContent.trim(), 'Executing');
+    });
+
+    it('first DENIED event followed by conflicting APPROVED event keeps all projections DENIED', async () => {
+      const promptId = '13131313-1313-4131-8131-000000000002';
+      const taskId = 'task-conflict-deny';
+      const badge = mockDoc.getElementById('approval-badge')!;
+      badge.hidden = false;
+      badge.textContent = '1';
+
+      projectApprovalRequested(
+        {
+          promptId,
+          requestId: 'req-conflict-2',
+          taskId,
+          tenantId: 'tenant-1',
+          title: 'Conflict Test 2',
+          riskTier: 'HIGH',
+          actionIdentifier: 'action:deploy',
+          expiresAt: 1_700_000_090_000,
+        },
+        new Date(1_700_000_020_000).toISOString(),
+      );
+      assert.equal(badge.textContent, '2');
+
+      apiClient.getTask = async () => createSampleTask({ taskId, state: 'AWAITING_APPROVAL' });
+      await openTaskDetail(taskId);
+
+      // 1. First terminal decision: DENIED
+      projectApprovalDecided({
+        promptId,
+        taskId,
+        decision: 'DENY',
+        state: 'DENIED',
+        receiptHash: 'receipt-first-deny',
+        decidedBy: 'sec-1',
+      });
+      assert.equal(badge.textContent, '1');
+
+      // 2. Conflicting replay: APPROVED
+      projectApprovalDecided({
+        promptId,
+        taskId,
+        decision: 'ALLOW',
+        state: 'APPROVED',
+        receiptHash: 'receipt-conflicting-allow',
+        decidedBy: 'sec-2',
+      });
+
+      // Verify all projections remain DENIED and badge did not decrement twice
+      assert.equal(badge.textContent, '1');
+      assert.equal(getTerminalApprovalDecision(promptId)?.state, 'DENIED');
+      assert.equal(getTerminalApprovalDecision(promptId)?.receiptHash, 'receipt-first-deny');
+      assert.equal(state.approvals[0].state, 'DENIED');
+      assert.equal(state.approvals[0].receiptHash, 'receipt-first-deny');
+
+      const card = mockDoc.querySelector(`.approval-card[data-prompt-id="${promptId}"]`);
+      assert.match(card?.querySelector('.status-badge')?.textContent ?? '', /Denied/);
+      assert.match(card?.querySelector('.evidence-hash')?.textContent ?? '', /receipt-first-de/);
+
+      const modalBadge = mockDoc.querySelector('#task-detail-content .status-badge');
+      assert.equal(modalBadge?.textContent.trim(), 'Failed');
+    });
+
+    it('preserves existing terminal REST state without ledger when conflicting SSE decision arrives and initializes ledger', async () => {
+      const promptId = '14141414-1414-4141-8141-000000000003';
+      const taskId = 'task-rest-terminal';
+      const badge = mockDoc.getElementById('approval-badge')!;
+      badge.hidden = false;
+      badge.textContent = '1';
+
+      // Populate state.approvals from REST without going through projectApprovalDecided
+      state.approvals = [
+        createSampleApproval({
+          promptId,
+          taskId,
+          state: 'DENIED',
+          receiptHash: 'rest-receipt-deny',
+          expiresAt: 1_700_000_090_000,
+        }),
+      ];
+      renderApprovals();
+      assert.equal(getTerminalApprovalDecision(promptId), undefined);
+
+      apiClient.getTask = async () => createSampleTask({ taskId, state: 'FAILED' });
+      await openTaskDetail(taskId);
+
+      // Conflicting SSE ALLOW arrives
+      projectApprovalDecided({
+        promptId,
+        taskId,
+        decision: 'ALLOW',
+        state: 'APPROVED',
+        receiptHash: 'sse-conflicting-allow',
+      });
+
+      // Existing terminal REST state must be preserved and ledger initialized consistently
+      assert.equal(badge.textContent, '1');
+      assert.equal(state.approvals[0].state, 'DENIED');
+      assert.equal(state.approvals[0].receiptHash, 'rest-receipt-deny');
+      assert.equal(getTerminalApprovalDecision(promptId)?.state, 'DENIED');
+      assert.equal(getTerminalApprovalDecision(promptId)?.receiptHash, 'rest-receipt-deny');
+
+      const card = mockDoc.querySelector(`.approval-card[data-prompt-id="${promptId}"]`);
+      assert.match(card?.querySelector('.status-badge')?.textContent ?? '', /Denied/);
+      const modalBadge = mockDoc.querySelector('#task-detail-content .status-badge');
+      assert.equal(modalBadge?.textContent.trim(), 'Failed');
+    });
+  });
 });
