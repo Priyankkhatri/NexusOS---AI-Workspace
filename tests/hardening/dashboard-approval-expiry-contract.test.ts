@@ -155,6 +155,18 @@ class MockElement {
     return `<${this.tagName.toLowerCase()} id="${this.id}">${this.innerHTML}</${this.tagName.toLowerCase()}>`;
   }
 
+  set outerHTML(html: string) {
+    if (!this.parentElement) return;
+    const nodes = parseHtmlToMockNodes(html, this.parentElement);
+    const idx = this.parentElement.children.indexOf(this);
+    if (idx !== -1) {
+      for (const n of nodes) {
+        n.parentElement = this.parentElement;
+      }
+      this.parentElement.children.splice(idx, 1, ...nodes);
+    }
+  }
+
   appendChild(child: MockElement): MockElement {
     child.parentElement = this;
     this.children.push(child);
@@ -348,6 +360,11 @@ import {
   renderApprovals,
   loadApprovals,
   projectApprovalRequested,
+  projectApprovalDecided,
+  handleStreamResetReconciliation,
+  _terminalApprovalDecisions,
+  MAX_TERMINAL_APPROVAL_DECISIONS,
+  getTerminalApprovalDecision,
   approvalExpiryManager,
   setApprovalClock,
   resetApprovalClock,
@@ -754,6 +771,314 @@ describe('Approval Expiry Contract Hardening', () => {
         card?.querySelector('.approval-action-btn[data-action="ALLOW"]')?.disabled,
         true,
       );
+    });
+  });
+
+  // ------------------------------------------------------------
+  // 5. Out-of-order terminal decision resurrection protection
+  // ------------------------------------------------------------
+  describe('Out-of-order terminal decision resurrection protection', () => {
+    for (const scenario of [
+      { decision: 'ALLOW' as const, state: 'APPROVED' as const },
+      { decision: 'DENY' as const, state: 'DENIED' as const },
+    ]) {
+      it(`1. (${scenario.state}) approval.decided arriving first prevents delayed approval.requested from inserting PENDING`, () => {
+        const promptId = `aaaa1111-1111-4111-8111-${scenario.state === 'APPROVED' ? '000000000001' : '000000000002'}`;
+        const futureExpiry = 1_700_000_090_000;
+
+        // Decision arrives BEFORE request is known locally
+        projectApprovalDecided({
+          promptId,
+          taskId: 'task-race-1',
+          decision: scenario.decision,
+          state: scenario.state,
+          receiptHash: `hash-${scenario.state}`,
+          decidedBy: 'ops-lead',
+        });
+
+        assert.equal(state.approvals.length, 0);
+        assert.equal(getTerminalApprovalDecision(promptId)?.state, scenario.state);
+
+        // Delayed approval.requested arrives in a later flush
+        projectApprovalRequested(
+          {
+            promptId,
+            requestId: 'req-race-1',
+            taskId: 'task-race-1',
+            tenantId: 'tenant-1',
+            title: 'Delayed Prompt',
+            riskTier: 'HIGH',
+            actionIdentifier: 'action:fs:write',
+            expiresAt: futureExpiry,
+          },
+          new Date(1_700_000_020_000).toISOString(),
+        );
+
+        assert.equal(state.approvals.length, 0);
+        assert.equal(findPendingApprovalForTask('task-race-1'), undefined);
+        assert.equal(mockDoc.querySelector(`.approval-card[data-prompt-id="${promptId}"]`), null);
+      });
+
+      it(`2. (${scenario.state}) decision-first ordering followed by stale getApprovals() never becomes actionable`, async () => {
+        const promptId = `bbbb1111-1111-4111-8111-${scenario.state === 'APPROVED' ? '000000000001' : '000000000002'}`;
+        const futureExpiry = 1_700_000_090_000;
+
+        projectApprovalDecided({
+          promptId,
+          taskId: 'task-race-2',
+          decision: scenario.decision,
+          state: scenario.state,
+          receiptHash: `hash-${scenario.state}`,
+        });
+
+        apiClient.getApprovals = async () => ({
+          items: [
+            {
+              promptId,
+              requestId: 'req-race-2',
+              taskId: 'task-race-2',
+              leaseId: 'lease-2',
+              tenantId: 'tenant-1',
+              title: 'Stale REST Prompt',
+              description: 'stale snapshot still says PENDING',
+              riskTier: 'HIGH',
+              actionIdentifier: 'action:fs:write',
+              nonce: 'nonce-2',
+              state: 'PENDING',
+              createdAt: 1_700_000_000_000,
+              expiresAt: futureExpiry,
+              isLockScreenPrivate: false,
+            },
+          ],
+          total: 1,
+        });
+
+        await loadApprovals();
+        assert.equal(state.approvals.length, 1);
+        assert.equal(state.approvals[0].state, scenario.state);
+        assert.equal(isApprovalActionable(state.approvals[0]), false);
+        assert.equal(findPendingApprovalForTask('task-race-2'), undefined);
+      });
+
+      it(`3. (${scenario.state}) decision-first ordering followed by task-detail approval hydration never exposes Approve/Reject`, async () => {
+        const promptId = `cccc1111-1111-4111-8111-${scenario.state === 'APPROVED' ? '000000000001' : '000000000002'}`;
+        const futureExpiry = 1_700_000_090_000;
+
+        projectApprovalDecided({
+          promptId,
+          taskId: 'task-race-3',
+          decision: scenario.decision,
+          state: scenario.state,
+          receiptHash: `hash-${scenario.state}`,
+        });
+
+        apiClient.getTask = async () =>
+          createSampleTask({ taskId: 'task-race-3', state: 'AWAITING_APPROVAL' });
+        apiClient.getApprovals = async () => ({
+          items: [
+            {
+              promptId,
+              requestId: 'req-race-3',
+              taskId: 'task-race-3',
+              leaseId: 'lease-3',
+              tenantId: 'tenant-1',
+              title: 'Stale Modal Hydration Prompt',
+              description: 'stale snapshot still says PENDING',
+              riskTier: 'HIGH',
+              actionIdentifier: 'action:fs:write',
+              nonce: 'nonce-3',
+              state: 'PENDING',
+              createdAt: 1_700_000_000_000,
+              expiresAt: futureExpiry,
+              isLockScreenPrivate: false,
+            },
+          ],
+          total: 1,
+        });
+
+        await openTaskDetail('task-race-3');
+        assert.equal(mockDoc.getElementById('task-approve-btn'), null);
+        assert.equal(mockDoc.getElementById('task-reject-btn'), null);
+        assert.equal(findPendingApprovalForTask('task-race-3'), undefined);
+      });
+    }
+
+    it('4. normal request-first, decision-second ordering continues to update existing approval correctly', () => {
+      const promptId = 'dddd1111-1111-4111-8111-000000000001';
+      projectApprovalRequested(
+        {
+          promptId,
+          requestId: 'req-normal',
+          taskId: 'task-normal',
+          tenantId: 'tenant-1',
+          title: 'Normal Prompt',
+          riskTier: 'HIGH',
+          actionIdentifier: 'action:fs:read',
+          expiresAt: 1_700_000_090_000,
+        },
+        new Date(1_700_000_020_000).toISOString(),
+      );
+
+      assert.equal(state.approvals.length, 1);
+      assert.equal(isApprovalActionable(state.approvals[0]), true);
+
+      projectApprovalDecided({
+        promptId,
+        taskId: 'task-normal',
+        decision: 'DENY',
+        state: 'DENIED',
+        receiptHash: 'hash-normal-deny',
+      });
+
+      assert.equal(state.approvals[0].state, 'DENIED');
+      assert.equal(state.approvals[0].receiptHash, 'hash-normal-deny');
+      assert.equal(isApprovalActionable(state.approvals[0]), false);
+    });
+
+    it('5. replayed or duplicated decision events remain idempotent and preserve first decision', () => {
+      const promptId = 'eeee1111-1111-4111-8111-000000000001';
+      const badge = mockDoc.getElementById('approval-badge')!;
+      badge.hidden = false;
+      badge.textContent = '1';
+
+      projectApprovalRequested(
+        {
+          promptId,
+          requestId: 'req-dup',
+          taskId: 'task-dup',
+          tenantId: 'tenant-1',
+          title: 'Dup Prompt',
+          riskTier: 'HIGH',
+          actionIdentifier: 'action:fs:read',
+          expiresAt: 1_700_000_090_000,
+        },
+        new Date(1_700_000_020_000).toISOString(),
+      );
+      assert.equal(badge.textContent, '2');
+
+      projectApprovalDecided({
+        promptId,
+        taskId: 'task-dup',
+        decision: 'ALLOW',
+        state: 'APPROVED',
+        receiptHash: 'hash-first',
+      });
+      assert.equal(badge.textContent, '1');
+
+      // Duplicate / conflicting replay must be idempotent
+      projectApprovalDecided({
+        promptId,
+        taskId: 'task-dup',
+        decision: 'DENY',
+        state: 'DENIED',
+        receiptHash: 'hash-second',
+      });
+      assert.equal(badge.textContent, '1');
+      assert.equal(getTerminalApprovalDecision(promptId)?.state, 'APPROVED');
+    });
+
+    it('6. stream reset / reconciliation does not discard terminal-state protection', async () => {
+      const promptId = 'ffff1111-1111-4111-8111-000000000001';
+      state.currentView = 'approvals';
+
+      projectApprovalDecided({
+        promptId,
+        taskId: 'task-reset',
+        decision: 'DENY',
+        state: 'DENIED',
+        receiptHash: 'hash-reset-deny',
+      });
+
+      const originalGetSummary = apiClient.getDashboardSummary;
+      apiClient.getDashboardSummary = async () => ({
+        tenantId: 'tenant-1',
+        activeTaskCount: 0,
+        pendingApprovalCount: 0,
+        completedTaskCount: 0,
+        failedTaskCount: 1,
+        connectedDeviceCount: 1,
+        healthStatus: 'HEALTHY',
+        updatedAt: new Date().toISOString(),
+      });
+      apiClient.getApprovals = async () => ({
+        items: [
+          {
+            promptId,
+            requestId: 'req-reset',
+            taskId: 'task-reset',
+            leaseId: 'lease-reset',
+            tenantId: 'tenant-1',
+            title: 'Stale After Reset',
+            description: 'desc',
+            riskTier: 'HIGH',
+            actionIdentifier: 'action:fs:write',
+            nonce: 'nonce-reset',
+            state: 'PENDING',
+            createdAt: 1_700_000_000_000,
+            expiresAt: 1_700_000_090_000,
+            isLockScreenPrivate: false,
+          },
+        ],
+        total: 1,
+      });
+
+      try {
+        await handleStreamResetReconciliation({
+          reason: 'SERVER_EPOCH_CHANGED',
+          currentEpoch: 'epoch-2',
+          currentSequence: 1,
+          message: 'Stream reset',
+        });
+
+        assert.equal(getTerminalApprovalDecision(promptId)?.state, 'DENIED');
+        assert.equal(state.approvals.length, 1);
+        assert.equal(state.approvals[0].state, 'DENIED');
+        assert.equal(isApprovalActionable(state.approvals[0]), false);
+      } finally {
+        apiClient.getDashboardSummary = originalGetSummary;
+      }
+    });
+
+    it('7. terminal-state ledger remains bounded and does not affect unrelated prompts', () => {
+      const totalInserted = MAX_TERMINAL_APPROVAL_DECISIONS + 25;
+      for (let i = 0; i < totalInserted; i++) {
+        projectApprovalDecided({
+          promptId: `prompt-bound-${i}`,
+          taskId: `task-bound-${i}`,
+          decision: i % 2 === 0 ? 'ALLOW' : 'DENY',
+          state: i % 2 === 0 ? 'APPROVED' : 'DENIED',
+          receiptHash: `hash-${i}`,
+        });
+      }
+
+      assert.equal(_terminalApprovalDecisions.size, MAX_TERMINAL_APPROVAL_DECISIONS);
+      // Oldest 25 entries evicted
+      assert.equal(getTerminalApprovalDecision('prompt-bound-0'), undefined);
+      assert.equal(getTerminalApprovalDecision('prompt-bound-24'), undefined);
+      // Most recent entries retained
+      assert.equal(
+        getTerminalApprovalDecision(`prompt-bound-${totalInserted - 1}`)?.state,
+        (totalInserted - 1) % 2 === 0 ? 'APPROVED' : 'DENIED',
+      );
+
+      // Unrelated legitimate prompt remains actionable
+      const freshPromptId = '99999999-9999-4999-8999-999999999999';
+      projectApprovalRequested(
+        {
+          promptId: freshPromptId,
+          requestId: 'req-fresh',
+          taskId: 'task-fresh',
+          tenantId: 'tenant-1',
+          title: 'Fresh Unrelated Prompt',
+          riskTier: 'MEDIUM',
+          actionIdentifier: 'action:fs:read',
+          expiresAt: 1_700_000_090_000,
+        },
+        new Date(1_700_000_020_000).toISOString(),
+      );
+      assert.equal(state.approvals.length, 1);
+      assert.equal(state.approvals[0].promptId, freshPromptId);
+      assert.equal(isApprovalActionable(state.approvals[0]), true);
     });
   });
 });

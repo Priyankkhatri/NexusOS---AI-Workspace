@@ -396,6 +396,40 @@ const MAX_SEEN_EVENT_IDS = 1000;
 const _seenEventIds = new Set<string>();
 const _seenEventIdsQueue: string[] = [];
 
+const MAX_TERMINAL_APPROVAL_DECISIONS = 1000;
+
+export interface TerminalApprovalDecisionRecord {
+  promptId: string;
+  taskId?: string;
+  decision: 'ALLOW' | 'DENY';
+  state: 'APPROVED' | 'DENIED';
+  receiptHash?: string;
+  decidedBy?: string;
+  userNotes?: string;
+  recordedAt: number;
+}
+
+const _terminalApprovalDecisions = new Map<string, TerminalApprovalDecisionRecord>();
+
+function recordTerminalApprovalDecision(record: TerminalApprovalDecisionRecord): void {
+  if (!record.promptId) return;
+  if (_terminalApprovalDecisions.has(record.promptId)) {
+    // Idempotent: preserve first authoritative terminal decision
+    return;
+  }
+  _terminalApprovalDecisions.set(record.promptId, record);
+  if (_terminalApprovalDecisions.size > MAX_TERMINAL_APPROVAL_DECISIONS) {
+    const oldestKey = _terminalApprovalDecisions.keys().next().value;
+    if (oldestKey !== undefined) {
+      _terminalApprovalDecisions.delete(oldestKey);
+    }
+  }
+}
+
+function getTerminalApprovalDecision(promptId: string): TerminalApprovalDecisionRecord | undefined {
+  return _terminalApprovalDecisions.get(promptId);
+}
+
 function markAndCheckSeenEvent(eventId: string): boolean {
   if (!eventId) return false;
   if (_seenEventIds.has(eventId)) {
@@ -906,6 +940,11 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
     return;
   }
 
+  // Never insert a pending approval if a terminal decision is already recorded for this promptId
+  if (getTerminalApprovalDecision(payload.promptId)) {
+    return;
+  }
+
   const now = getApprovalNow();
   const existing = state.approvals.find((a) => a.promptId === payload.promptId);
   if (existing) {
@@ -990,8 +1029,26 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
 }
 
 function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
+  const isApprovedDecision = payload.decision === 'ALLOW' || payload.state === 'APPROVED';
+  const decisionState: 'APPROVED' | 'DENIED' = isApprovedDecision ? 'APPROVED' : 'DENIED';
+  const alreadyRecorded = getTerminalApprovalDecision(payload.promptId);
+
+  recordTerminalApprovalDecision({
+    promptId: payload.promptId,
+    taskId: payload.taskId,
+    decision: payload.decision,
+    state: decisionState,
+    receiptHash: payload.receiptHash,
+    decidedBy: payload.decidedBy,
+    userNotes: payload.userNotes,
+    recordedAt: getApprovalNow(),
+  });
+
   const app = state.approvals.find((a) => a.promptId === payload.promptId);
-  const decisionState = payload.decision === 'ALLOW' ? 'APPROVED' : 'DENIED';
+  const wasAlreadyTerminal =
+    Boolean(alreadyRecorded) ||
+    (app !== undefined && (app.state === 'APPROVED' || app.state === 'DENIED'));
+
   if (app) {
     app.state = decisionState;
     if (payload.receiptHash) {
@@ -1086,20 +1143,22 @@ function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
     }
   }
 
-  // Decrement approval badge without allowing it to become negative
-  const badge = $('approval-badge');
-  let currentBadgeCount = 0;
-  if (badge && !badge.hidden && badge.textContent) {
-    const parsed = parseInt(badge.textContent, 10);
-    if (!isNaN(parsed)) currentBadgeCount = parsed;
-  }
-  const newBadgeCount = Math.max(0, currentBadgeCount - 1);
-  updateApprovalBadge(newBadgeCount);
+  // Decrement approval badge without allowing it to become negative (idempotent on duplicate decisions)
+  if (!wasAlreadyTerminal) {
+    const badge = $('approval-badge');
+    let currentBadgeCount = 0;
+    if (badge && !badge.hidden && badge.textContent) {
+      const parsed = parseInt(badge.textContent, 10);
+      if (!isNaN(parsed)) currentBadgeCount = parsed;
+    }
+    const newBadgeCount = Math.max(0, currentBadgeCount - 1);
+    updateApprovalBadge(newBadgeCount);
 
-  if (state.summary) {
-    state.summary.pendingApprovalCount = Math.max(0, state.summary.pendingApprovalCount - 1);
+    if (state.summary) {
+      state.summary.pendingApprovalCount = Math.max(0, state.summary.pendingApprovalCount - 1);
+    }
+    setTextContent('pending-approval-count', String(newBadgeCount));
   }
-  setTextContent('pending-approval-count', String(newBadgeCount));
 }
 
 function projectTelemetrySample(payload: TelemetrySamplePayload): void {
@@ -1217,6 +1276,7 @@ function applyActivityItem(activityItem: ActivityItemResponse): void {
 function _resetProjectionState(): void {
   approvalExpiryManager.stop();
   resetApprovalClock();
+  _terminalApprovalDecisions.clear();
   _pendingStateEvents.clear();
   _pendingHistoryEvents = [];
   _seenEventIds.clear();
@@ -1781,8 +1841,20 @@ async function executeApprovalDecision(
   const result = await apiClient.submitApprovalDecision(promptId, payload);
 
   // Authoritative state update
+  const terminalState: 'APPROVED' | 'DENIED' =
+    result.decision === 'ALLOW' || result.state === 'APPROVED' ? 'APPROVED' : 'DENIED';
   item.state = result.state;
   item.receiptHash = result.receiptHash;
+  recordTerminalApprovalDecision({
+    promptId,
+    taskId: item.taskId || result.taskId,
+    decision: result.decision,
+    state: terminalState,
+    receiptHash: result.receiptHash,
+    decidedBy: result.decidedBy,
+    userNotes: result.userNotes,
+    recordedAt: getApprovalNow(),
+  });
   approvalExpiryManager.sync();
 
   const targetTaskId = item.taskId || result.taskId;
@@ -1925,6 +1997,7 @@ async function openTaskDetail(taskId: string): Promise<void> {
           const now = getApprovalNow();
           for (const item of appRes.items) {
             if (!isValidExpiryTimestamp(item.expiresAt)) continue;
+            const terminalDecision = getTerminalApprovalDecision(item.promptId);
             const existing = state.approvals.find((a) => a.promptId === item.promptId);
             if (!existing) {
               state.approvals.push({
@@ -1940,7 +2013,12 @@ async function openTaskDetail(taskId: string): Promise<void> {
                 nonce: item.nonce,
                 createdAt: item.createdAt,
                 expiresAt: item.expiresAt,
-                state: now > item.expiresAt ? 'EXPIRED' : item.state,
+                state: terminalDecision
+                  ? terminalDecision.state
+                  : now > item.expiresAt
+                    ? 'EXPIRED'
+                    : item.state,
+                receiptHash: terminalDecision?.receiptHash,
               });
             }
           }
@@ -2541,10 +2619,30 @@ async function loadApprovals(): Promise<void> {
     if (approvalRes.items && approvalRes.items.length > 0) {
       for (const item of approvalRes.items) {
         if (!isValidExpiryTimestamp(item.expiresAt)) continue;
+        const terminalDecision = getTerminalApprovalDecision(item.promptId);
         const existing = existingById.get(item.promptId);
         // Stale refresh protection: never resurrect a locally decided or expired approval
         if (existing && existing.state !== 'PENDING') {
           nextApprovals.push(existing);
+          continue;
+        }
+        if (terminalDecision) {
+          nextApprovals.push({
+            promptId: item.promptId,
+            taskId: item.taskId,
+            title: item.title,
+            description: item.description,
+            riskTier: item.riskTier,
+            actionIdentifier: item.actionIdentifier,
+            capabilityId: item.capabilityId,
+            runtimeCategory: 'security',
+            submittedBy: item.deviceId || 'agent',
+            nonce: item.nonce,
+            createdAt: item.createdAt,
+            expiresAt: item.expiresAt,
+            state: terminalDecision.state,
+            receiptHash: terminalDecision.receiptHash,
+          });
           continue;
         }
         const isExpired = now > item.expiresAt || item.state === 'EXPIRED';
@@ -4726,6 +4824,9 @@ export {
   recordRestSnapshotSuccess,
   recordLiveEventSuccess,
   _seenEventIds,
+  _terminalApprovalDecisions,
+  MAX_TERMINAL_APPROVAL_DECISIONS,
+  getTerminalApprovalDecision,
   _pendingStateEvents,
   _pendingHistoryEvents,
   _reconcileBuffer,
