@@ -230,7 +230,7 @@ export class NativeApprovalHost {
     const now = Date.now();
 
     for (const item of this.prompts.values()) {
-      if (item.state === 'PENDING' && item.expiresAt > now) {
+      if (item.state === 'PENDING' && now <= item.expiresAt) {
         if (!tenantId || item.tenantId === tenantId) {
           pending.push({ ...item });
         }

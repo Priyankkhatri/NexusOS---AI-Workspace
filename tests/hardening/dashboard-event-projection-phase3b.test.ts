@@ -957,6 +957,7 @@ describe('Task 067 Phase 3B: Web Dashboard Real-Time Event Projection', () => {
         riskTier: 'HIGH',
         actionIdentifier: 'sh:exec',
         createdAt: new Date().toISOString(),
+        expiresAt: Date.now() + 60000,
         state: 'PENDING',
       },
     ];

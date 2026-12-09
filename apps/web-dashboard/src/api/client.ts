@@ -7,6 +7,7 @@
  * 063-SEC-01 - 063-SEC-05: Read-only projections for agents, delegations, and persistent memory.
  */
 
+import { z } from 'zod';
 import type {
   AgentRecord,
   AgentRole,
@@ -27,6 +28,7 @@ import type {
   MemoryGraphNodeType,
   MemoryGraphEdgeType,
 } from '@nexusos/contracts';
+import { ApprovalExpiryTimestampSchema } from '../approval-expiry.js';
 
 export type {
   AgentRecord,
@@ -136,6 +138,45 @@ export interface ApprovalItemResponse {
   expiresAt: number;
   isLockScreenPrivate: boolean;
   metadata?: Record<string, unknown>;
+}
+
+export const ApprovalItemResponseSchema = z
+  .object({
+    promptId: z.string().min(1),
+    requestId: z.string().min(1).optional(),
+    taskId: z.string().min(1).optional(),
+    stepId: z.string().min(1).optional(),
+    leaseId: z.string().min(1).optional(),
+    tenantId: z.string().min(1).optional(),
+    deviceId: z.string().optional(),
+    title: z.string().min(1),
+    description: z.string().optional(),
+    riskTier: z.enum(['LOW', 'MEDIUM', 'HIGH', 'CRITICAL']).optional(),
+    actionIdentifier: z.string().min(1).optional(),
+    capabilityId: z.string().min(1).optional(),
+    targetResource: z.string().optional(),
+    reversibility: z.enum(['REVERSIBLE', 'IRREVERSIBLE']).optional(),
+    nonce: z.string().min(1).optional(),
+    state: z.enum(['PENDING', 'APPROVED', 'DENIED', 'EXPIRED', 'CANCELLED']),
+    createdAt: z.union([z.number(), z.string()]).optional(),
+    expiresAt: ApprovalExpiryTimestampSchema,
+    isLockScreenPrivate: z.boolean().optional(),
+    metadata: z.record(z.unknown()).optional(),
+  })
+  .passthrough();
+
+/**
+ * Runtime validator for approval items returned from backend APIs.
+ * Rejects missing, zero, negative, non-integer, or malformed expiresAt values.
+ */
+export function parseApprovalItemResponse(raw: unknown): ApprovalItemResponse {
+  const parsed = ApprovalItemResponseSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new Error(
+      `Invalid approval item payload (expiresAt contract violation): ${parsed.error.message}`,
+    );
+  }
+  return parsed.data as unknown as ApprovalItemResponse;
 }
 
 export interface ApprovalDecisionRequest {
@@ -279,9 +320,23 @@ export class DashboardAPIClient {
 
   /**
    * Get pending approval prompts (053-SEC-01 & 053-SEC-02)
+   * Validates each item against the mandatory expiresAt contract.
    */
   async getApprovals(): Promise<{ items: ApprovalItemResponse[]; total: number }> {
-    return this.request<{ items: ApprovalItemResponse[]; total: number }>('/v1/approvals');
+    const raw = await this.request<{ items?: unknown[]; total?: number }>('/v1/approvals');
+    const rawItems = Array.isArray(raw.items) ? raw.items : [];
+    const validItems: ApprovalItemResponse[] = [];
+    for (const entry of rawItems) {
+      try {
+        validItems.push(parseApprovalItemResponse(entry));
+      } catch (err) {
+        console.warn('[DashboardAPIClient] Rejected malformed approval record:', err);
+      }
+    }
+    return {
+      items: validItems,
+      total: validItems.length,
+    };
   }
 
   /**

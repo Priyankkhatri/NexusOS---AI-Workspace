@@ -14,6 +14,7 @@ import {
   sanitizeHTML,
   formatRelativeTime,
   DashboardAPIError,
+  parseApprovalItemResponse,
   type DashboardSummaryResponse,
   type TaskItemResponse,
   type ActivityItemResponse,
@@ -32,6 +33,16 @@ import {
   type MemoryGraphNodeType,
   type MemoryGraphEdgeType,
 } from './api/client.js';
+import {
+  ApprovalExpiryManager,
+  isValidExpiryTimestamp,
+  isApprovalExpired,
+  isApprovalActionable as checkApprovalActionable,
+  formatRemainingExpirySeconds,
+  getApprovalNow,
+  setApprovalClock,
+  resetApprovalClock,
+} from './approval-expiry.js';
 import { TelemetryStreamClient, type ConnectionState } from './telemetry-stream-client.js';
 import {
   type TelemetryStreamEvent,
@@ -67,7 +78,7 @@ export interface ApprovalViewModel {
   nonce?: string;
   leaseHeader?: Record<string, unknown>;
   createdAt: number | string;
-  expiresAt?: number;
+  expiresAt: number;
   state: string; // 'PENDING' | 'APPROVED' | 'DENIED' | 'EXPIRED' | 'RECONCILING'
   receiptHash?: string;
   policyDecision?: {
@@ -891,6 +902,18 @@ function projectTaskStatusChanged(payload: TaskStatusChangedPayload, occurredAt:
 }
 
 function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt: string): void {
+  if (!isValidExpiryTimestamp(payload.expiresAt)) {
+    return;
+  }
+
+  const now = getApprovalNow();
+  const existing = state.approvals.find((a) => a.promptId === payload.promptId);
+  if (existing) {
+    // Delayed SSE approval.requested must never overwrite an existing resolved or expired approval
+    return;
+  }
+
+  const isExpiredOnArrival = now > payload.expiresAt;
   const newApproval: ApprovalViewModel = {
     promptId: payload.promptId,
     taskId: payload.taskId,
@@ -903,14 +926,15 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
     submittedBy: 'agent',
     createdAt: occurredAt,
     expiresAt: payload.expiresAt,
-    state: 'PENDING',
+    state: isExpiredOnArrival ? 'EXPIRED' : 'PENDING',
   };
 
-  if (!state.approvals.some((a) => a.promptId === payload.promptId)) {
-    state.approvals = [newApproval, ...state.approvals].slice(0, 50);
-  }
+  state.approvals = [newApproval, ...state.approvals].slice(0, 50);
 
-  if (typeof document === 'undefined') return;
+  if (typeof document === 'undefined') {
+    approvalExpiryManager.sync();
+    return;
+  }
 
   const container = $('approval-list-container');
   if (container) {
@@ -940,6 +964,11 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
     }
   }
 
+  if (isExpiredOnArrival) {
+    approvalExpiryManager.sync();
+    return;
+  }
+
   // Increment approval badge
   const badge = $('approval-badge');
   let currentCount = 0;
@@ -947,7 +976,7 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
     const parsed = parseInt(badge.textContent, 10);
     if (!isNaN(parsed)) currentCount = parsed;
   } else {
-    currentCount = state.approvals.filter((a) => a.state === 'PENDING').length - 1;
+    currentCount = state.approvals.filter((a) => isApprovalActionable(a)).length - 1;
     if (currentCount < 0) currentCount = 0;
   }
   const nextCount = currentCount + 1;
@@ -957,6 +986,7 @@ function projectApprovalRequested(payload: ApprovalRequestedPayload, occurredAt:
     state.summary.pendingApprovalCount = Math.max(state.summary.pendingApprovalCount, nextCount);
   }
   setTextContent('pending-approval-count', String(nextCount));
+  approvalExpiryManager.sync();
 }
 
 function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
@@ -968,6 +998,7 @@ function projectApprovalDecided(payload: ApprovalDecidedPayload): void {
       app.receiptHash = payload.receiptHash;
     }
   }
+  approvalExpiryManager.sync();
 
   if (typeof document === 'undefined') return;
 
@@ -1184,6 +1215,8 @@ function applyActivityItem(activityItem: ActivityItemResponse): void {
 }
 
 function _resetProjectionState(): void {
+  approvalExpiryManager.stop();
+  resetApprovalClock();
   _pendingStateEvents.clear();
   _pendingHistoryEvents = [];
   _seenEventIds.clear();
@@ -1569,19 +1602,128 @@ function isTaskCancellable(state: string): boolean {
   ].includes(state);
 }
 
-function findPendingApprovalForTask(taskId: string): ApprovalViewModel | undefined {
-  const now = Date.now();
-  return state.approvals.find(
-    (a) =>
-      a.taskId === taskId &&
-      a.state === 'PENDING' &&
-      (a.expiresAt === undefined || a.expiresAt > now),
-  );
+function decrementPendingApprovalBadge(): void {
+  if (typeof document === 'undefined') return;
+  const badge = $('approval-badge');
+  let currentCount = 0;
+  if (badge && !badge.hidden && badge.textContent) {
+    const parsed = parseInt(badge.textContent, 10);
+    if (!isNaN(parsed)) currentCount = parsed;
+  }
+  const newCount = Math.max(0, currentCount - 1);
+  updateApprovalBadge(newCount);
+  if (state.summary) {
+    state.summary.pendingApprovalCount = Math.max(0, state.summary.pendingApprovalCount - 1);
+  }
+  setTextContent('pending-approval-count', String(newCount));
 }
 
-function isApprovalActionable(item: ApprovalViewModel): boolean {
-  const now = Date.now();
-  return item.state === 'PENDING' && (item.expiresAt === undefined || item.expiresAt > now);
+function markApprovalCardExpiredInDOM(promptId: string): void {
+  if (typeof document === 'undefined') return;
+  const card = document.querySelector<HTMLElement>(`.approval-card[data-prompt-id="${promptId}"]`);
+  if (!card) return;
+
+  card.querySelectorAll<HTMLButtonElement>('.approval-action-btn').forEach((btn) => {
+    btn.disabled = true;
+    btn.setAttribute('aria-disabled', 'true');
+  });
+
+  const badge = card.querySelector<HTMLElement>('.approval-card__header .status-badge');
+  if (badge) {
+    badge.className = 'status-badge status-badge--cancelled';
+    badge.textContent = '⏱ Expired / Stale';
+  }
+
+  const confirmBox = card.querySelector<HTMLElement>(`#approval-confirm-${promptId}`);
+  const confirmBtn = card.querySelector<HTMLButtonElement>(`#confirm-decision-${promptId}`);
+  const errorEl = card.querySelector<HTMLElement>(`#approval-error-${promptId}`);
+  if (confirmBox && confirmBox.style.display !== 'none') {
+    if (confirmBtn) {
+      confirmBtn.disabled = true;
+      confirmBtn.setAttribute('aria-disabled', 'true');
+    }
+    if (errorEl) {
+      errorEl.style.display = 'block';
+      errorEl.textContent = 'This approval prompt has expired.';
+    }
+  }
+}
+
+function markTaskModalApprovalExpiredInDOM(promptId: string): void {
+  if (typeof document === 'undefined') return;
+  const content = $('task-detail-content');
+  if (!content) return;
+
+  const approveBtn = content.querySelector<HTMLButtonElement>('#task-approve-btn');
+  const rejectBtn = content.querySelector<HTMLButtonElement>('#task-reject-btn');
+  if (approveBtn && approveBtn.dataset['promptId'] === promptId) {
+    approveBtn.disabled = true;
+    approveBtn.setAttribute('aria-disabled', 'true');
+  }
+  if (rejectBtn && rejectBtn.dataset['promptId'] === promptId) {
+    rejectBtn.disabled = true;
+    rejectBtn.setAttribute('aria-disabled', 'true');
+  }
+
+  const countdownEl = content.querySelector<HTMLElement>('#task-approval-countdown');
+  if (countdownEl) {
+    countdownEl.className = 'detail-row__value approval-countdown-text approval-countdown--expired';
+    countdownEl.textContent = '⏱ Expired / Stale';
+  }
+
+  const modalApprovalBox = content.querySelector<HTMLElement>('#modal-approval-confirmation-box');
+  const modalConfirmBtn = content.querySelector<HTMLButtonElement>('#modal-confirm-approval-btn');
+  const modalErrorEl = content.querySelector<HTMLElement>('#modal-approval-error-message');
+  if (modalApprovalBox && modalApprovalBox.style.display !== 'none') {
+    if (modalConfirmBtn) {
+      modalConfirmBtn.disabled = true;
+      modalConfirmBtn.setAttribute('aria-disabled', 'true');
+    }
+    if (modalErrorEl) {
+      modalErrorEl.style.display = 'block';
+      modalErrorEl.textContent = 'This approval prompt has expired.';
+    }
+  }
+}
+
+const approvalExpiryManager = new ApprovalExpiryManager<ApprovalViewModel>({
+  getItems: () => state.approvals,
+  onTick: (item, remainingSec) => {
+    if (typeof document === 'undefined') return;
+    const card = document.querySelector<HTMLElement>(
+      `.approval-card[data-prompt-id="${item.promptId}"]`,
+    );
+    if (card) {
+      const badge = card.querySelector<HTMLElement>(
+        '.approval-card__header .status-badge--awaiting_approval',
+      );
+      if (badge) {
+        badge.textContent = `Awaiting Decision (${remainingSec}s)`;
+      }
+    }
+    if (state.openTaskId && item.taskId === state.openTaskId) {
+      const countdownEl = document.getElementById('task-approval-countdown');
+      if (countdownEl) {
+        countdownEl.textContent = `Expires in ${remainingSec}s`;
+      }
+    }
+  },
+  onExpire: (item) => {
+    markApprovalCardExpiredInDOM(item.promptId);
+    if (state.openTaskId && item.taskId === state.openTaskId) {
+      markTaskModalApprovalExpiredInDOM(item.promptId);
+    }
+    decrementPendingApprovalBadge();
+  },
+});
+
+function findPendingApprovalForTask(taskId: string): ApprovalViewModel | undefined {
+  const now = getApprovalNow();
+  return state.approvals.find((a) => a.taskId === taskId && checkApprovalActionable(a, now));
+}
+
+function isApprovalActionable(item: ApprovalViewModel, nowMs: number = getApprovalNow()): boolean {
+  return checkApprovalActionable(item, nowMs);
 }
 
 async function executeApprovalDecision(
@@ -1597,7 +1739,15 @@ async function executeApprovalDecision(
       `/v1/approvals/${promptId}/decision`,
     );
   }
-  if (item.state !== 'PENDING' || (item.expiresAt !== undefined && Date.now() > item.expiresAt)) {
+  if (!isApprovalActionable(item, getApprovalNow())) {
+    if (item.state === 'PENDING') {
+      item.state = 'EXPIRED';
+      markApprovalCardExpiredInDOM(promptId);
+      if (state.openTaskId && item.taskId === state.openTaskId) {
+        markTaskModalApprovalExpiredInDOM(promptId);
+      }
+      approvalExpiryManager.sync();
+    }
     throw new DashboardAPIError(
       410,
       { code: 'PROMPT_EXPIRED', message: `Approval prompt '${promptId}' has expired.` },
@@ -1633,6 +1783,7 @@ async function executeApprovalDecision(
   // Authoritative state update
   item.state = result.state;
   item.receiptHash = result.receiptHash;
+  approvalExpiryManager.sync();
 
   const targetTaskId = item.taskId || result.taskId;
   if (targetTaskId) {
@@ -1771,8 +1922,11 @@ async function openTaskDetail(taskId: string): Promise<void> {
       try {
         const appRes = await apiClient.getApprovals();
         if (appRes.items && appRes.items.length > 0) {
+          const now = getApprovalNow();
           for (const item of appRes.items) {
-            if (!state.approvals.some((a) => a.promptId === item.promptId)) {
+            if (!isValidExpiryTimestamp(item.expiresAt)) continue;
+            const existing = state.approvals.find((a) => a.promptId === item.promptId);
+            if (!existing) {
               state.approvals.push({
                 promptId: item.promptId,
                 taskId: item.taskId,
@@ -1786,7 +1940,7 @@ async function openTaskDetail(taskId: string): Promise<void> {
                 nonce: item.nonce,
                 createdAt: item.createdAt,
                 expiresAt: item.expiresAt,
-                state: item.state,
+                state: now > item.expiresAt ? 'EXPIRED' : item.state,
               });
             }
           }
@@ -1917,6 +2071,14 @@ async function openTaskDetail(taskId: string): Promise<void> {
           <span class="detail-row__label">Updated</span>
           <span class="detail-row__value">${sanitizeHTML(new Date(task.updatedAt).toLocaleString())}</span>
         </div>
+        ${
+          isAwaiting && pendingApproval
+            ? `<div class="detail-row" id="task-approval-expiry-row">
+                <span class="detail-row__label">Approval Expiry</span>
+                <span class="detail-row__value approval-countdown-text" id="task-approval-countdown">Expires in ${formatRemainingExpirySeconds(pendingApproval.expiresAt)}s</span>
+              </div>`
+            : ''
+        }
       </div>
 
       ${actionsSection}
@@ -1938,6 +2100,7 @@ async function openTaskDetail(taskId: string): Promise<void> {
 
     const actionsContainer = content.querySelector<HTMLElement>('#task-detail-actions');
     const announcementEl = content.querySelector<HTMLElement>('#task-detail-announcement');
+    approvalExpiryManager.sync();
 
     // Bind Phase 4C Approval controls in modal
     const approveBtn = content.querySelector<HTMLButtonElement>('#task-approve-btn');
@@ -1966,6 +2129,21 @@ async function openTaskDetail(taskId: string): Promise<void> {
       const promptId = pendingApproval.promptId;
 
       const showApprovalConfirmation = (decision: 'ALLOW' | 'DENY') => {
+        const currentItem = state.approvals.find((a) => a.promptId === promptId);
+        if (!currentItem || !isApprovalActionable(currentItem)) {
+          if (currentItem && currentItem.state === 'PENDING') {
+            currentItem.state = 'EXPIRED';
+          }
+          markTaskModalApprovalExpiredInDOM(promptId);
+          markApprovalCardExpiredInDOM(promptId);
+          approvalExpiryManager.sync();
+          if (modalApprovalErrorEl) {
+            modalApprovalErrorEl.style.display = 'block';
+            modalApprovalErrorEl.textContent = 'This approval prompt has expired.';
+          }
+          return;
+        }
+
         activeDecision = decision;
         actionsContainer.style.display = 'none';
         modalApprovalBox.style.display = 'block';
@@ -2020,6 +2198,19 @@ async function openTaskDetail(taskId: string): Promise<void> {
 
       modalConfirmBtn.addEventListener('click', async () => {
         if (isSubmittingDecision) return; // Duplicate submission guard
+
+        // Recheck expiry immediately before submitting decision
+        const currentItem = state.approvals.find((a) => a.promptId === promptId);
+        if (!currentItem || !isApprovalActionable(currentItem)) {
+          if (currentItem && currentItem.state === 'PENDING') {
+            currentItem.state = 'EXPIRED';
+          }
+          markTaskModalApprovalExpiredInDOM(promptId);
+          markApprovalCardExpiredInDOM(promptId);
+          approvalExpiryManager.sync();
+          return;
+        }
+
         isSubmittingDecision = true;
 
         modalConfirmBtn.disabled = true;
@@ -2079,6 +2270,9 @@ async function openTaskDetail(taskId: string): Promise<void> {
               errorMsg = 'This approval prompt has expired.';
               const item = state.approvals.find((a) => a.promptId === promptId);
               if (item) item.state = 'EXPIRED';
+              markTaskModalApprovalExpiredInDOM(promptId);
+              markApprovalCardExpiredInDOM(promptId);
+              approvalExpiryManager.sync();
             } else if (err.statusCode === 400) {
               errorMsg = 'Nonce mismatch or invalid input. Approval prompt is stale.';
             } else if (err.statusCode === 403) {
@@ -2296,6 +2490,7 @@ function initTaskDetailModal(): void {
   });
   modal.addEventListener('close', () => {
     state.openTaskId = undefined;
+    approvalExpiryManager.sync();
   });
 
   // Handle Escape key: dismiss confirmation if open without closing the whole dialog
@@ -2339,46 +2534,39 @@ async function loadApprovals(): Promise<void> {
   try {
     // 053-SEC-01 & 053-SEC-02: Query canonical approvals projection
     const approvalRes = await apiClient.getApprovals().catch(() => ({ items: [], total: 0 }));
+    const now = getApprovalNow();
+    const existingById = new Map(state.approvals.map((a) => [a.promptId, a]));
+    const nextApprovals: ApprovalViewModel[] = [];
+
     if (approvalRes.items && approvalRes.items.length > 0) {
-      state.approvals = approvalRes.items.map((item) => ({
-        promptId: item.promptId,
-        taskId: item.taskId,
-        title: item.title,
-        description: item.description,
-        riskTier: item.riskTier,
-        actionIdentifier: item.actionIdentifier,
-        capabilityId: item.capabilityId,
-        runtimeCategory: 'security',
-        submittedBy: item.deviceId || 'agent',
-        nonce: item.nonce,
-        createdAt: item.createdAt,
-        expiresAt: item.expiresAt,
-        state: item.state,
-      }));
-    } else {
-      // Fallback to tasks in AWAITING_APPROVAL state if no approval prompt records
-      const response = await apiClient.getTasks({ status: 'AWAITING_APPROVAL', limit: 50 });
-      state.approvals = response.items.map((task) => ({
-        promptId: task.taskId,
-        taskId: task.taskId,
-        title: task.title,
-        description: `Approval required for ${task.capabilityId}`,
-        riskTier:
-          task.runtimeCategory === 'filesystem' || task.runtimeCategory === 'terminal'
-            ? 'HIGH'
-            : task.runtimeCategory === 'browser'
-              ? 'CRITICAL'
-              : 'MEDIUM',
-        actionIdentifier: task.capabilityId,
-        capabilityId: task.capabilityId,
-        runtimeCategory: task.runtimeCategory,
-        targetAgentId: task.targetAgentId,
-        submittedBy: task.submittedBy,
-        createdAt: task.createdAt,
-        state: 'PENDING',
-        policyDecision: task.policyDecision,
-      }));
+      for (const item of approvalRes.items) {
+        if (!isValidExpiryTimestamp(item.expiresAt)) continue;
+        const existing = existingById.get(item.promptId);
+        // Stale refresh protection: never resurrect a locally decided or expired approval
+        if (existing && existing.state !== 'PENDING') {
+          nextApprovals.push(existing);
+          continue;
+        }
+        const isExpired = now > item.expiresAt || item.state === 'EXPIRED';
+        nextApprovals.push({
+          promptId: item.promptId,
+          taskId: item.taskId,
+          title: item.title,
+          description: item.description,
+          riskTier: item.riskTier,
+          actionIdentifier: item.actionIdentifier,
+          capabilityId: item.capabilityId,
+          runtimeCategory: 'security',
+          submittedBy: item.deviceId || 'agent',
+          nonce: item.nonce,
+          createdAt: item.createdAt,
+          expiresAt: item.expiresAt,
+          state: isExpired && item.state === 'PENDING' ? 'EXPIRED' : item.state,
+        });
+      }
     }
+
+    state.approvals = nextApprovals;
     renderApprovals();
   } catch (err) {
     console.error('[Dashboard] Failed to load approvals:', err);
@@ -2389,7 +2577,10 @@ function renderApprovals(): void {
   const container = $('approval-list-container');
   const empty = $('approval-list-empty');
 
-  if (!container) return;
+  if (!container) {
+    approvalExpiryManager.sync();
+    return;
+  }
 
   if (state.approvals.length === 0) {
     if (empty) empty.hidden = false;
@@ -2397,6 +2588,7 @@ function renderApprovals(): void {
       container,
       empty?.outerHTML || '<div class="empty-state"><p>No pending approvals.</p></div>',
     );
+    approvalExpiryManager.sync();
     return;
   }
 
@@ -2406,10 +2598,11 @@ function renderApprovals(): void {
   setSafeHTML(container, cards);
   bindApprovalActionButtons(container);
   bindTaskDetailTriggers(container);
+  approvalExpiryManager.sync();
 }
 
 function generateApprovalCardHTML(item: ApprovalViewModel): string {
-  const now = Date.now();
+  const now = getApprovalNow();
   const title = sanitizeHTML(item.title);
   const promptId = sanitizeHTML(item.promptId);
   const taskId = sanitizeHTML(item.taskId || item.promptId);
@@ -2421,11 +2614,10 @@ function generateApprovalCardHTML(item: ApprovalViewModel): string {
     typeof item.createdAt === 'number' ? new Date(item.createdAt).toISOString() : item.createdAt,
   );
 
-  const isExpired =
-    (item.expiresAt !== undefined && now > item.expiresAt) || item.state === 'EXPIRED';
+  const expired = isApprovalExpired(item, now);
 
   let effectiveState = item.state;
-  if (isExpired && effectiveState === 'PENDING') {
+  if (expired && effectiveState === 'PENDING') {
     effectiveState = 'EXPIRED';
   }
 
@@ -2442,13 +2634,11 @@ function generateApprovalCardHTML(item: ApprovalViewModel): string {
     stateBadge =
       '<span class="status-badge status-badge--dispatched">↻ Reconciling with backend...</span>';
   } else {
-    const remainingSec = item.expiresAt
-      ? Math.max(0, Math.round((item.expiresAt - now) / 1000))
-      : null;
-    stateBadge = `<span class="status-badge status-badge--awaiting_approval">Awaiting Decision ${remainingSec !== null ? `(${remainingSec}s)` : ''}</span>`;
+    const remainingSec = formatRemainingExpirySeconds(item.expiresAt, now);
+    stateBadge = `<span class="status-badge status-badge--awaiting_approval">Awaiting Decision (${remainingSec}s)</span>`;
   }
 
-  const isActionable = effectiveState === 'PENDING' && !isExpired;
+  const isActionable = isApprovalActionable({ ...item, state: effectiveState }, now);
 
   return `
     <div class="approval-card" role="listitem" data-prompt-id="${promptId}" data-task-id="${taskId}">
@@ -2530,6 +2720,14 @@ function bindApprovalActionButtons(containerOrCard: HTMLElement): void {
 
         const item = state.approvals.find((a) => a.promptId === promptId);
         if (!item || !isApprovalActionable(item)) {
+          if (item && item.state === 'PENDING') {
+            item.state = 'EXPIRED';
+          }
+          markApprovalCardExpiredInDOM(promptId);
+          if (item?.taskId && state.openTaskId === item.taskId) {
+            markTaskModalApprovalExpiredInDOM(promptId);
+          }
+          approvalExpiryManager.sync();
           if (errorEl) {
             errorEl.style.display = 'block';
             errorEl.textContent = 'This approval prompt has expired or is no longer actionable.';
@@ -2597,6 +2795,21 @@ function bindApprovalActionButtons(containerOrCard: HTMLElement): void {
       confirmBtn.addEventListener('click', async (e) => {
         e.stopPropagation();
         if (isSubmitting) return; // Duplicate submission guard
+
+        // Recheck expiry immediately before submitting decision
+        const currentItem = state.approvals.find((a) => a.promptId === promptId);
+        if (!currentItem || !isApprovalActionable(currentItem)) {
+          if (currentItem && currentItem.state === 'PENDING') {
+            currentItem.state = 'EXPIRED';
+          }
+          markApprovalCardExpiredInDOM(promptId);
+          if (currentItem?.taskId && state.openTaskId === currentItem.taskId) {
+            markTaskModalApprovalExpiredInDOM(promptId);
+          }
+          approvalExpiryManager.sync();
+          return;
+        }
+
         isSubmitting = true;
 
         confirmBtn.disabled = true;
@@ -2689,6 +2902,9 @@ function bindApprovalActionButtons(containerOrCard: HTMLElement): void {
               errorMsg = 'This approval prompt has expired.';
               const item = state.approvals.find((a) => a.promptId === promptId);
               if (item) item.state = 'EXPIRED';
+              markTaskModalApprovalExpiredInDOM(promptId);
+              markApprovalCardExpiredInDOM(promptId);
+              approvalExpiryManager.sync();
               const badge = card.querySelector<HTMLElement>('.approval-card__header .status-badge');
               if (badge) {
                 badge.className = 'status-badge status-badge--cancelled';
@@ -4521,6 +4737,15 @@ export {
   isApprovalActionable,
   executeApprovalDecision,
   renderApprovals,
+  loadApprovals,
   bindApprovalActionButtons,
   updateApprovalBadge,
+  approvalExpiryManager,
+  isApprovalExpired,
+  isValidExpiryTimestamp,
+  formatRemainingExpirySeconds,
+  getApprovalNow,
+  setApprovalClock,
+  resetApprovalClock,
+  parseApprovalItemResponse,
 };

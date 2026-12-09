@@ -17,7 +17,7 @@ However, an exhaustive, source-level audit of the entire codebase reveals that N
 
 1. **Volatile Task & Workflow Persistence:** The backend task execution engine (`services/backend/src/tasks/controller.ts`) previously persisted tasks, execution leases, idempotency tokens, and receipts exclusively in an in-memory `Map<string, TaskRecord>`. Process restarts discarded all task history, active delegations, and SSE buffers. In Roadmap Prompt 1, this has been upgraded to durable SQLite-backed task persistence (`SqliteTaskRepository` using Node 24 native `node:sqlite` `DatabaseSync`). Note that `DatabaseBoundary` in `services/backend/src/database/boundary.ts` is currently a simulated infrastructure boundary that toggles an in-memory boolean rather than maintaining a live database connection.
 2. **Simulated Runtime Stubs (Browser & Local AI):** The browser runtime (`runtimes/browser/runtime.ts`) enforces security checks and sandbox boundary limits, but navigation and DOM content extraction return hardcoded mock HTML strings rather than driving a real headless Chromium/Playwright instance. The local AI runtime possesses complete VRAM offload math and GGUF inspection logic, but runtime model inference falls back to simulated strings or loopback external HTTP endpoints (`127.0.0.1:11434`, `:8080`, `:1234`) rather than native in-process llama.cpp execution.
-3. **Approval Contract Discrepancy (HITL Expiry):** The authoritative backend contract (`ApprovalPromptItemSchema`) mandates `expiresAt: z.number().int().positive()` as a required field with strict server-side TTL invalidation. Conversely, the web dashboard accommodates `expiresAt?: number` and treats `undefined` as non-expiring, introducing contract drift.
+3. **Approval Contract Discrepancy (HITL Expiry — Resolved in Prompt 2):** The authoritative backend contract (`ApprovalPromptItemSchema`) mandates `expiresAt: z.number().int().positive()` in epoch milliseconds. In Prompt 2, `ApprovalViewModel`, `DashboardAPIClient`, and dashboard UI/timer reconciliation were hardened to enforce mandatory positive integer `expiresAt` (valid while `now <= expiresAt`, expired when `now > expiresAt`), rejecting missing or malformed expiry values and disabling expired prompts automatically.
 4. **Monorepo Lifecycle & Operational Scripts:** The repository lacks top-level `start`, `dev`, and packaging orchestration scripts to simultaneously launch the backend API and host the web dashboard with proper reverse proxying or CORS.
 5. **Empty Structural Placeholders:** Monorepo top-level directories `infrastructure/`, `runtimes/`, and `tools/` contain only placeholder `README.md` files without production deployment manifests or container definitions.
 
@@ -72,7 +72,7 @@ The full scope of NexusOS is defined across five core design artifacts:
 | Subsystem                                                            | Intended Role                                                                                              | Current Source Implementation                                                                                | Status                 | Gaps / Real-World Blockers                                                                                                                                                                                                       |
 | -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | **Backend REST & SSE API** (`services/backend`)                      | Central control plane for task submission, lifecycle state machine, event streams, and agent registration. | Express 4.x server with TypeScript routes for tasks, approvals, health, and SSE. Fully tested via supertest. | **COMPLETE (DURABLE)** | Task persistence is backed by `SqliteTaskRepository` (native `node:sqlite`). DatabaseBoundary is currently a simulated connectivity boundary; production wiring entrypoints are configured via factory and planned for Prompt 3. |
-| **Contracts & Protocol** (`packages/contracts`)                      | Authoritative Zod schemas for tasks, events, approvals, policies, and agent capabilities.                  | Comprehensive schemas in `packages/contracts/src/` with strict validation rules.                             | **COMPLETE**           | Discrepancy identified between `ApprovalPromptItemSchema.expiresAt` (required) and dashboard viewmodel (optional).                                                                                                               |
+| **Contracts & Protocol** (`packages/contracts`)                      | Authoritative Zod schemas for tasks, events, approvals, policies, and agent capabilities.                  | Comprehensive schemas in `packages/contracts/src/` with strict validation rules.                             | **COMPLETE**           | Contract alignment verified: `expiresAt` is strictly mandatory (positive integer epoch ms) across backend and dashboard.                                                                                                         |
 | **Policy Engine** (`services/policy`)                                | RBAC, tenant isolation, and cryptographic lease token generation.                                          | HMAC-SHA256 signature generation and validation, policy rule evaluators in `services/policy/src/`.           | **COMPLETE**           | Relies on in-process symmetric secrets; KMS/vault integration is not wired.                                                                                                                                                      |
 | **Identity Service** (`services/identity`)                           | User, service account, and tenant authentication and session token issuance.                               | In-process JWT signer/verifier with tenant claims validation.                                                | **COMPLETE**           | In-process library only; does not provide standalone OAuth2/OIDC provider bridge.                                                                                                                                                |
 | **Memory & Graph Store** (`services/backend/src/memory`)             | Local semantic memory and knowledge graph storage.                                                         | Full SQLite-backed store with vector cosine similarity, FTS5 full-text search, and node/edge relationships.  | **COMPLETE**           | Functional and durable. Fully tested with Node 24 native SQLite engine (`node:sqlite` `DatabaseSync`).                                                                                                                           |
@@ -194,30 +194,18 @@ Furthermore, in `apps/desktop-agent/src/ui/approval-host.ts`:
   }
   ```
 
-### 8.3 Web Dashboard Implementation Inspection
+### 8.3 Web Dashboard Implementation & Hardening (Prompt 2)
 
-In `apps/web-dashboard/src/main.ts`:
+In Prompt 2, `apps/web-dashboard/src/main.ts`, `apps/web-dashboard/src/api/client.ts`, and `apps/web-dashboard/src/approval-expiry.ts` were aligned with the authoritative backend contract:
 
-- The viewmodel definition defines `expiresAt` as optional:
-  ```typescript
-  export interface ApprovalViewModel {
-    ...
-    expiresAt?: number;
-  }
-  ```
-- The actionability check permits `undefined`:
-  ```typescript
-  export function isApprovalActionable(item: ApprovalViewModel): boolean {
-    const now = Date.now();
-    return item.state === 'PENDING' && (item.expiresAt === undefined || item.expiresAt > now);
-  }
-  ```
+- **`expiresAt` is mandatory:** `ApprovalViewModel.expiresAt` is a required `number` (positive integer in epoch milliseconds), enforced at runtime by `ApprovalItemResponseSchema` and `isValidExpiryTimestamp()`.
+- **Exact expiry boundary:** An approval is valid while `Date.now() <= expiresAt` and expired when `Date.now() > expiresAt`. Missing, zero, negative, non-integer, or malformed expiry values are never treated as non-expiring.
+- **Authoritative backend & client protection:** The backend (`apps/desktop-agent/src/ui/approval-host.ts` and `services/backend/src/tasks/controller.ts`) remains final authority, rejecting expired decisions with `410 PROMPT_EXPIRED`. The dashboard automatically updates countdowns, disables expired controls without reload, and rechecks expiry immediately before decision submission.
 
 ### 8.4 Root Cause & Resolution
 
-- **Root Cause:** The dashboard viewmodel and helper functions were written defensively to accommodate loose synthetic mock payloads in test fixtures where `expiresAt` was omitted.
-- **Contract Reality:** A prompt without `expiresAt` violates the authoritative schema (`ApprovalPromptItemSchema`) and is rejected by the backend. The backend never emits an approval prompt lacking `expiresAt`.
-- **Resolution Plan:** Harden `ApprovalViewModel` in `apps/web-dashboard/src/main.ts` to mandate `expiresAt: number`, remove the `expiresAt === undefined` fallback, and update test fixtures to provide valid timestamps matching the backend schema.
+- **Root Cause:** The dashboard viewmodel and helper functions were previously written defensively to accommodate loose synthetic mock payloads in test fixtures where `expiresAt` was omitted, and `loadApprovals()` had an unexpiring task fallback.
+- **Resolution:** Removed the `expiresAt === undefined` and task fallback paths, enforced `expiresAt: number` across `ApprovalViewModel` and `DashboardAPIClient.getApprovals()`, added a shared `ApprovalExpiryManager`, and added regression tests in `tests/hardening/dashboard-approval-expiry-contract.test.ts`.
 
 ---
 
@@ -226,7 +214,7 @@ In `apps/web-dashboard/src/main.ts`:
 | Subsystem / Capability                     | Current Classification      | Priority          | Description of Required Work                                                                                                |
 | ------------------------------------------ | --------------------------- | ----------------- | --------------------------------------------------------------------------------------------------------------------------- |
 | **Durable Task Persistence**               | PARTIALLY COMPLETE          | **P0 (Critical)** | Replace backend `Map<string, TaskRecord>` with SQLite `SqliteTaskRepository` adhering to ACID transactions.                 |
-| **Approval Contract Expiry Hardening**     | COMPLETE (Discrepancy)      | **P0 (Critical)** | Align web dashboard `ApprovalViewModel` to strictly require `expiresAt: number` matching contract schema.                   |
+| **Approval Contract Expiry Hardening**     | COMPLETE                    | **P0 (Critical)** | Resolved in Prompt 2: `ApprovalViewModel` and API validation strictly enforce mandatory `expiresAt: number`.                |
 | **Monorepo Dev/Start Orchestration**       | NOT IMPLEMENTED             | **P1 (High)**     | Add `dev` and `start` scripts to root `package.json`, bundle static web dashboard serving into backend.                     |
 | **Real Headless Browser Adapter**          | SIMULATED                   | **P1 (High)**     | Introduce Playwright/Puppeteer driver behind `BrowserRuntime` for genuine DOM extraction.                                   |
 | **Local AI GGUF Model Execution**          | PARTIALLY COMPLETE          | **P1 (High)**     | Integrate verifiable local model download verification, llama.cpp bindings or verified loopback integration.                |
