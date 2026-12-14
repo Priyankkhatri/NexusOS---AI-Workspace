@@ -209,7 +209,7 @@ export async function runBenchmark(options = {}) {
     };
   }
 
-  const gpuAccelerated = isNativeAttached && !plan.cpuFallback;
+  const gpuAccelerated = isNativeAttached && !plan.isCpuFallback && plan.placement.gpuLayers > 0;
   const cpuFallback = !gpuAccelerated;
 
   // Strict truthfulness invariant checks

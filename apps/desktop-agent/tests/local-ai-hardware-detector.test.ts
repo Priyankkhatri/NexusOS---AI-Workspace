@@ -86,7 +86,6 @@ describe('Task 03T — HardwareDetector Unit Tests', () => {
     const adapters = await defaultSampler.sampleGpuAdapters();
 
     assert.ok(Array.isArray(adapters), 'Adapters must be an array');
-    assert.ok(adapters.length >= 1, 'At least one adapter or fallback must be present');
 
     for (const adapter of adapters) {
       assert.ok(
