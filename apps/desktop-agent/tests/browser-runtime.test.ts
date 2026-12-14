@@ -16,6 +16,7 @@ import { ExecutionLeaseBoundary } from '../src/permissions/lease-boundary.js';
 import { RuntimeRegistry } from '../src/registry/runtime-registry.js';
 import { BrowserExecutionPolicy } from '../src/runtimes/browser/policy.js';
 import { BrowserRuntime } from '../src/runtimes/browser/runtime.js';
+import { MockBrowserEngine } from '../src/runtimes/browser/engine.js';
 import { BrowserOperationName } from '../src/runtimes/browser/types.js';
 
 class AllowPolicyEvaluator implements PolicyEvaluator {
@@ -55,7 +56,14 @@ describe('Browser Runtime — Session Isolation, Navigation, & Security', () => 
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexusos-brw-test-'));
     leaseBoundary = new ExecutionLeaseBoundary(new AllowPolicyEvaluator());
-    runtime = new BrowserRuntime(leaseBoundary);
+    runtime = new BrowserRuntime(
+      leaseBoundary,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new MockBrowserEngine(),
+    );
 
     validLease = {
       lease_id: '00000000-0000-4000-8000-000000000001',

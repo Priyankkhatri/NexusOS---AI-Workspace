@@ -19,6 +19,8 @@ import { AgentIdentityProvider } from '../src/identity/agent-identity.js';
 import { ControlPlaneClient } from '../src/communication/types.js';
 import { InMemoryLocalStateStore } from '../src/state/local-state-store.js';
 import { Logger } from '@nexusos/backend';
+import { BrowserRuntime } from '../src/runtimes/browser/runtime.js';
+import { MockBrowserEngine } from '../src/runtimes/browser/engine.js';
 
 class StubAllowPolicyEvaluator implements PolicyEvaluator {
   async evaluate(request: PolicyDecisionRequest): Promise<PolicyDecisionResult> {
@@ -134,6 +136,15 @@ describe('Task 044 — Adversarial Security Regression Test Suite (044-SEC-01 to
       fatal: () => {},
     } as unknown as Logger;
 
+    const mockBrowserRuntime = new BrowserRuntime(
+      leaseBoundary,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new MockBrowserEngine(),
+    );
+
     agent = new DesktopAgent(
       config,
       identityProvider,
@@ -141,6 +152,27 @@ describe('Task 044 — Adversarial Security Regression Test Suite (044-SEC-01 to
       leaseBoundary,
       stateStore,
       baseLogger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockBrowserRuntime,
     );
 
     await agent.start();
@@ -427,7 +459,7 @@ describe('Task 044 — Adversarial Security Regression Test Suite (044-SEC-01 to
     assert.strictEqual(agent.browserRuntime.sessionManager.listSessions().length, 2);
 
     // Perform shutdown
-    agent.browserRuntime.shutdown();
+    await agent.browserRuntime.shutdown();
 
     assert.strictEqual(agent.browserRuntime.sessionManager.listSessions().length, 0);
     assert.strictEqual(fs.existsSync(s1.profilePath), false);

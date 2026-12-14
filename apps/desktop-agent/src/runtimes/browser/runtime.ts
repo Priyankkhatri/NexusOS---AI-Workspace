@@ -1,6 +1,5 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import path from 'node:path';
 import {
   createEventEnvelope,
   EventEnvelope,
@@ -26,6 +25,7 @@ import { AgentLogger } from '../../observability/agent-logger.js';
 import { PathSecurityService } from '../filesystem/path-security.js';
 import { DomainSecurityService } from './domain-security.js';
 import { BrowserSessionManager } from './session-manager.js';
+import { BrowserEngine, BrowserEngineSecurityError, PlaywrightBrowserEngine } from './engine.js';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 function ensureUuid(val?: string): string {
@@ -42,6 +42,7 @@ export class BrowserRuntime {
     public readonly sessionManager: BrowserSessionManager = new BrowserSessionManager(),
     private readonly pathSecurity: PathSecurityService = new PathSecurityService(),
     private readonly logger?: AgentLogger,
+    private readonly engine: BrowserEngine = new PlaywrightBrowserEngine(domainSecurity, logger),
   ) {}
 
   public getDescriptor(): ToolRuntimeDescriptor {
@@ -84,13 +85,37 @@ export class BrowserRuntime {
       BrowserOperationName.NAVIGATE,
       request.sessionId,
       context,
-      async () => {
-        this.sessionManager.updateSessionUrl(request.sessionId, sec.normalizedUrl);
+      async (session) => {
+        const limits = { ...DEFAULT_BROWSER_RESOURCE_LIMITS, ...context.limits };
+        const allowedDomains =
+          request.allowedDomains ?? this.sessionManager.getSessionAllowedDomains(session.sessionId);
+
+        let navResult;
+        try {
+          navResult = await this.engine.navigate(
+            session,
+            sec.normalizedUrl,
+            allowedDomains,
+            limits.navigationTimeoutMs,
+          );
+        } catch (err: unknown) {
+          if (err instanceof BrowserEngineSecurityError) {
+            throw createNexusOSError(err.errorCode, ErrorCategory.AUTHORIZATION, err.message);
+          }
+          throw createNexusOSError(
+            'NAVIGATION_FAILED',
+            ErrorCategory.SYSTEM,
+            err instanceof Error ? err.message : String(err),
+          );
+        }
+
+        this.sessionManager.setSessionAllowedDomains(session.sessionId, allowedDomains);
+        this.sessionManager.updateSessionUrl(request.sessionId, navResult.finalUrl);
 
         return {
-          activeUrl: sec.normalizedUrl,
-          data: sec.normalizedUrl,
-          meta: { domain: sec.domain },
+          activeUrl: navResult.finalUrl,
+          data: navResult.finalUrl,
+          meta: { domain: sec.domain, title: navResult.title },
         };
       },
       sec.normalizedUrl,
@@ -112,18 +137,13 @@ export class BrowserRuntime {
         const limits = { ...DEFAULT_BROWSER_RESOURCE_LIMITS, ...context.limits };
         const maxBytes = request.maxSizeBytes ?? limits.maxExtractionSizeBytes;
 
-        const rawContent = `<html><body><main>Structured Content for session ${session.sessionId} at ${session.activeUrl || 'about:blank'}</main></body></html>`;
-        const contentBuffer = Buffer.from(rawContent, 'utf-8');
-        const truncated = contentBuffer.length > maxBytes;
-        const finalContent = truncated
-          ? contentBuffer.subarray(0, maxBytes).toString('utf-8')
-          : rawContent;
+        const extracted = await this.engine.extractContent(session, request.selector, maxBytes);
 
         return {
           activeUrl: session.activeUrl,
-          bytesProcessed: contentBuffer.length,
-          data: finalContent,
-          meta: { truncated },
+          bytesProcessed: extracted.bytesProcessed,
+          data: extracted.content,
+          meta: { truncated: extracted.truncated },
         };
       },
     );
@@ -141,13 +161,33 @@ export class BrowserRuntime {
       request.sessionId,
       context,
       async (session) => {
+        const sensitiveRegex =
+          /password|passwd|login|auth|mfa|totp|2fa|otp|captcha|paywall|credit[_-]?card|ssn|card|cvv|pin|checkout|pay|purchase|transfer|confirm|delete|account|security|submit|approve|withdraw/i;
         const lowerSelector = request.selector.toLowerCase();
-        const isSensitive =
+        let isSensitive =
           request.isSensitiveForm ||
           request.actionType === 'submit' ||
-          /password|login|auth|mfa|captcha|paywall|credit[_-]?card|ssn|card|cvv|pin|checkout|pay|purchase|transfer|confirm|delete|account|security|submit|approve|withdraw/i.test(
-            lowerSelector,
-          );
+          sensitiveRegex.test(lowerSelector);
+
+        if (!isSensitive) {
+          const inspected = await this.engine.inspectElement(session, request.selector);
+          if (inspected.found) {
+            const inspectedText = [
+              inspected.inputType,
+              inspected.name,
+              inspected.id,
+              inspected.ariaLabel,
+              inspected.placeholder,
+              inspected.textContent,
+              inspected.formAction,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            if (inspected.inputType === 'password' || sensitiveRegex.test(inspectedText)) {
+              isSensitive = true;
+            }
+          }
+        }
 
         if (isSensitive) {
           return {
@@ -158,9 +198,16 @@ export class BrowserRuntime {
           };
         }
 
+        const interactResult = await this.engine.interactForm(
+          session,
+          request.selector,
+          request.actionType === 'click' ? 'click' : 'fill',
+          request.value,
+        );
+
         return {
-          activeUrl: session.activeUrl,
-          data: true,
+          activeUrl: interactResult.currentUrl ?? session.activeUrl,
+          data: interactResult.performed,
         };
       },
     );
@@ -192,26 +239,20 @@ export class BrowserRuntime {
         }
 
         const limits = { ...DEFAULT_BROWSER_RESOURCE_LIMITS, ...context.limits };
-        const mockPngBuffer = Buffer.from(`MOCK_PNG_SCREENSHOT_${session.sessionId}_${Date.now()}`);
+        const format = request.format === 'jpeg' ? 'jpeg' : 'png';
+        const fullPage = false;
 
-        if (mockPngBuffer.length > limits.maxScreenshotSizeBytes) {
-          throw createNexusOSError(
-            'SCREENSHOT_TOO_LARGE',
-            ErrorCategory.VALIDATION,
-            `Screenshot size (${mockPngBuffer.length} bytes) exceeds limit (${limits.maxScreenshotSizeBytes} bytes).`,
-          );
-        }
-
-        const destDir = path.dirname(pathSec.canonicalPath);
-        if (!fs.existsSync(destDir)) {
-          fs.mkdirSync(destDir, { recursive: true });
-        }
-
-        fs.writeFileSync(pathSec.canonicalPath, mockPngBuffer);
+        const shotResult = await this.engine.captureScreenshot(
+          session,
+          pathSec.canonicalPath,
+          format,
+          fullPage,
+          limits.maxScreenshotSizeBytes,
+        );
 
         return {
           activeUrl: session.activeUrl,
-          bytesProcessed: mockPngBuffer.length,
+          bytesProcessed: shotResult.bytesWritten,
           data: pathSec.canonicalPath,
         };
       },
@@ -273,26 +314,33 @@ export class BrowserRuntime {
         }
 
         const limits = { ...DEFAULT_BROWSER_RESOURCE_LIMITS, ...context.limits };
-        const mockDownloadBuffer = Buffer.from(`MOCK_DOWNLOAD_DATA_${request.downloadUrl}`);
+        const allowedDomains =
+          request.allowedDomains ?? this.sessionManager.getSessionAllowedDomains(session.sessionId);
 
-        if (mockDownloadBuffer.length > limits.maxDownloadSizeBytes) {
+        let downloadResult;
+        try {
+          downloadResult = await this.engine.downloadFile(
+            session,
+            domainSec.normalizedUrl,
+            pathSec.canonicalPath,
+            allowedDomains,
+            limits.maxDownloadSizeBytes,
+            limits.navigationTimeoutMs,
+          );
+        } catch (err: unknown) {
+          if (err instanceof BrowserEngineSecurityError) {
+            throw createNexusOSError(err.errorCode, ErrorCategory.AUTHORIZATION, err.message);
+          }
           throw createNexusOSError(
-            'DOWNLOAD_TOO_LARGE',
-            ErrorCategory.VALIDATION,
-            `Download size (${mockDownloadBuffer.length} bytes) exceeds limit (${limits.maxDownloadSizeBytes} bytes).`,
+            'DOWNLOAD_FAILED',
+            ErrorCategory.SYSTEM,
+            err instanceof Error ? err.message : String(err),
           );
         }
 
-        const destDir = path.dirname(pathSec.canonicalPath);
-        if (!fs.existsSync(destDir)) {
-          fs.mkdirSync(destDir, { recursive: true });
-        }
-
-        fs.writeFileSync(pathSec.canonicalPath, mockDownloadBuffer);
-
         return {
-          activeUrl: session.activeUrl,
-          bytesProcessed: mockDownloadBuffer.length,
+          activeUrl: downloadResult.finalUrl || session.activeUrl,
+          bytesProcessed: downloadResult.bytesWritten,
           data: pathSec.canonicalPath,
         };
       },
@@ -334,10 +382,32 @@ export class BrowserRuntime {
         }
 
         const stat = fs.statSync(pathSec.canonicalPath);
+        if (!stat.isFile()) {
+          throw createNexusOSError(
+            'INVALID_UPLOAD_SOURCE',
+            ErrorCategory.VALIDATION,
+            `Upload source path '${pathSec.canonicalPath}' is not a regular file.`,
+          );
+        }
+
+        const limits = { ...DEFAULT_BROWSER_RESOURCE_LIMITS, ...context.limits };
+        if (stat.size > limits.maxDownloadSizeBytes) {
+          throw createNexusOSError(
+            'UPLOAD_TOO_LARGE',
+            ErrorCategory.VALIDATION,
+            `Upload file size (${stat.size} bytes) exceeds limit (${limits.maxDownloadSizeBytes} bytes).`,
+          );
+        }
+
+        const uploadResult = await this.engine.uploadFile(
+          session,
+          request.selector,
+          pathSec.canonicalPath,
+        );
 
         return {
           activeUrl: session.activeUrl,
-          bytesProcessed: stat.size,
+          bytesProcessed: uploadResult.bytesUploaded,
           data: true,
         };
       },
@@ -345,10 +415,16 @@ export class BrowserRuntime {
   }
 
   /**
-   * Shuts down the browser runtime by cleaning up all active browser sessions
-   * and their profile directories. Safe to call multiple times.
+   * Shuts down the browser runtime by closing all active browser contexts
+   * and cleaning up all active browser sessions and their profile directories.
+   * Safe to call multiple times.
    */
-  public shutdown(): void {
+  public async shutdown(): Promise<void> {
+    try {
+      await this.engine.shutdown();
+    } catch {
+      // Suppress engine shutdown errors to not block agent stop
+    }
     try {
       this.sessionManager.cleanupAbandonedSessions(0);
     } catch {
@@ -358,7 +434,7 @@ export class BrowserRuntime {
   }
 
   /**
-   * Clears browser session state and profiles.
+   * Clears browser session state, closes its context, and deletes its profile.
    */
   public async clearSession(
     request: ClearSessionRequest,
@@ -369,6 +445,7 @@ export class BrowserRuntime {
       request.sessionId,
       context,
       async () => {
+        await this.engine.closeSession(request.sessionId);
         const cleared = this.sessionManager.clearSession(request.sessionId);
         return {
           data: cleared,

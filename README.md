@@ -133,29 +133,29 @@ NexusOS/
 
 All capabilities are implemented, tested, and verified in CI as of Task 041.
 
-| Capability                  | Description                                                                                |
-| --------------------------- | ------------------------------------------------------------------------------------------ |
-| **Workflow Engine**         | DAG-based workflow execution with state machine, checkpointing, and retry policy           |
-| **Agent Orchestrator**      | Central task dispatch, capability routing, and execution lifecycle management              |
-| **Task Scheduler**          | Priority queue with admission control, retry policy, and backpressure                      |
-| **Filesystem Runtime**      | Authorized file read/write with path traversal protection and symlink escape prevention    |
-| **Terminal Runtime**        | Process execution with supervisor, resource limits, and command authorization              |
-| **Browser Runtime**         | Controlled browser automation with domain allowlist enforcement                            |
-| **Local AI Runtime**        | Hardware detection, resource governor, model cache, and provider adapter management        |
-| **Clipboard / IDE Runtime** | Clipboard read/write and IDE adapter with authorized IPC channels                          |
-| **Tray UI / Approval Host** | System tray controller and native approval request routing                                 |
-| **Secrets Vault**           | Secret storage, reference authorization, injection, redaction, and offline revocation      |
-| **Background Updater**      | Artifact download, HMAC integrity verification, and staged update delivery                 |
-| **Health / Recovery**       | Readiness gate, health monitor, crash recovery, and process reconciliation                 |
-| **Configuration Manager**   | Multi-source config with signed revision verification, LKG rollback, and observer registry |
-| **State Manager**           | AES-256-GCM encrypted local persistence with atomic journaling and schema migration        |
-| **Memory Cache**            | Ephemeral context storage with TTL, capacity bounds, and eviction                          |
-| **Telemetry**               | Structured logging, spool with HMAC batch integrity, backpressure, and redaction           |
-| **Notification Manager**    | Host-plane notification dispatch with policy gate enforcement                              |
-| **Device Runtime**          | Hardware posture query, device info, and authorized device operation execution             |
-| **Plugin Verifier**         | Plugin manifest validation and catalog integrity checking                                  |
-| **Control Plane Client**    | Authenticated outbound communication to the cloud coordination plane                       |
-| **IPC Manager**             | Channel-multiplexed secure local IPC with per-handler lease and scope enforcement          |
+| Capability                  | Description                                                                                                   |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| **Workflow Engine**         | DAG-based workflow execution with state machine, checkpointing, and retry policy                              |
+| **Agent Orchestrator**      | Central task dispatch, capability routing, and execution lifecycle management                                 |
+| **Task Scheduler**          | Priority queue with admission control, retry policy, and backpressure                                         |
+| **Filesystem Runtime**      | Authorized file read/write with path traversal protection and symlink escape prevention                       |
+| **Terminal Runtime**        | Process execution with supervisor, resource limits, and command authorization                                 |
+| **Browser Runtime**         | Real headless Chromium automation (Playwright) with request-level SSRF, DNS, and domain allowlist enforcement |
+| **Local AI Runtime**        | Hardware detection, resource governor, model cache, and provider adapter management                           |
+| **Clipboard / IDE Runtime** | Clipboard read/write and IDE adapter with authorized IPC channels                                             |
+| **Tray UI / Approval Host** | System tray controller and native approval request routing                                                    |
+| **Secrets Vault**           | Secret storage, reference authorization, injection, redaction, and offline revocation                         |
+| **Background Updater**      | Artifact download, HMAC integrity verification, and staged update delivery                                    |
+| **Health / Recovery**       | Readiness gate, health monitor, crash recovery, and process reconciliation                                    |
+| **Configuration Manager**   | Multi-source config with signed revision verification, LKG rollback, and observer registry                    |
+| **State Manager**           | AES-256-GCM encrypted local persistence with atomic journaling and schema migration                           |
+| **Memory Cache**            | Ephemeral context storage with TTL, capacity bounds, and eviction                                             |
+| **Telemetry**               | Structured logging, spool with HMAC batch integrity, backpressure, and redaction                              |
+| **Notification Manager**    | Host-plane notification dispatch with policy gate enforcement                                                 |
+| **Device Runtime**          | Hardware posture query, device info, and authorized device operation execution                                |
+| **Plugin Verifier**         | Plugin manifest validation and catalog integrity checking                                                     |
+| **Control Plane Client**    | Authenticated outbound communication to the cloud coordination plane                                          |
+| **IPC Manager**             | Channel-multiplexed secure local IPC with per-handler lease and scope enforcement                             |
 
 ---
 

@@ -3028,7 +3028,7 @@ export class DesktopAgent {
     this.deviceRuntime.shutdown();
     this.filesystemRuntime.shutdown();
     this.terminalRuntime.shutdown();
-    this.browserRuntime.shutdown();
+    await this.browserRuntime.shutdown();
     this.pluginRuntime.shutdown();
     this.ideAdapter.reset();
 

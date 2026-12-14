@@ -34,6 +34,7 @@ import {
   BrowserRuntime,
   DomainSecurityService,
   ExecutionLeaseBoundary,
+  MockBrowserEngine,
 } from '@nexusos/desktop-agent';
 import {
   PolicyEvaluator,
@@ -139,7 +140,14 @@ describe('Task 055 — Browser Runtime Hardening & Governed Security Invariants'
   beforeEach(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexusos-task-055-'));
     leaseBoundary = new ExecutionLeaseBoundary(new AllowAllPolicyEvaluator(), TEST_SECRET);
-    runtime = new BrowserRuntime(leaseBoundary);
+    runtime = new BrowserRuntime(
+      leaseBoundary,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new MockBrowserEngine(),
+    );
 
     allScopesLease = createSignedLease(TASK_A, TENANT_A, [
       'browser:read',
@@ -320,6 +328,11 @@ describe('Task 055 — Browser Runtime Hardening & Governed Security Invariants'
     it('denies operation when policy evaluator evaluates to DENY', async () => {
       const denyRuntime = new BrowserRuntime(
         new ExecutionLeaseBoundary(new DenyAllPolicyEvaluator(), TEST_SECRET),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        new MockBrowserEngine(),
       );
       const session = denyRuntime.sessionManager.createSession(
         TASK_A,

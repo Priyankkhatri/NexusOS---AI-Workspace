@@ -41,6 +41,9 @@ jobs:
       - name: TypeScript Typecheck
         run: pnpm run typecheck
 
+      - name: Install Playwright Chromium Browser
+        run: pnpm --filter @nexusos/desktop-agent exec playwright install --with-deps chromium
+
       - name: Execute Test Suite
         run: pnpm run test
 

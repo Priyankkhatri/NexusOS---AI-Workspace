@@ -256,6 +256,94 @@ export class DomainSecurityService {
       return true;
     }
 
+    // IPv4-mapped IPv6 (e.g. ::ffff:127.0.0.1 or ::ffff:7f00:1)
+    if (target.startsWith('::ffff:')) {
+      const mapped = target.slice('::ffff:'.length);
+      if (this.isPrivateOrLocalIp(mapped)) {
+        return true;
+      }
+    }
+
     return false;
+  }
+
+  /**
+   * Validates a URL synchronously via `validateUrl` and then resolves its
+   * hostname via DNS to reject domains that resolve to prohibited private,
+   * loopback, link-local, or cloud metadata IP addresses.
+   *
+   * Note on DNS rebinding: This check prevents static/initial DNS-to-private-IP
+   * SSRF at request interception time. Because Chromium opens the underlying TCP
+   * socket independently rather than pinning the socket to the pre-resolved IP,
+   * an attacker-controlled authoritative DNS server with a 0-second TTL could
+   * theoretically rebind between this lookup and the TCP connect.
+   */
+  public async validateUrlWithDns(
+    rawUrl: string,
+    allowedDomains: string[] = [],
+  ): Promise<DomainSecurityResult> {
+    const syncResult = this.validateUrl(rawUrl, allowedDomains);
+    if (!syncResult.valid) {
+      return syncResult;
+    }
+
+    let parsed: URL;
+    try {
+      parsed = new URL(syncResult.normalizedUrl || rawUrl);
+    } catch {
+      return {
+        valid: false,
+        normalizedUrl: rawUrl,
+        error: {
+          code: 'INVALID_URL',
+          message: 'Invalid URL syntax.',
+        },
+      };
+    }
+
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    const net = await import('node:net');
+    if (net.isIP(hostname) !== 0) {
+      return syncResult;
+    }
+
+    try {
+      const dns = await import('node:dns/promises');
+      const records = await dns.lookup(hostname, { all: true, verbatim: true });
+      if (!records || records.length === 0) {
+        return {
+          valid: false,
+          normalizedUrl: syncResult.normalizedUrl,
+          error: {
+            code: 'SSRF_BLOCKED',
+            message: `DNS resolution returned no addresses for '${hostname}'.`,
+          },
+        };
+      }
+      for (const record of records) {
+        if (this.isPrivateOrLocalIp(record.address)) {
+          return {
+            valid: false,
+            normalizedUrl: syncResult.normalizedUrl,
+            error: {
+              code: 'SSRF_BLOCKED',
+              message: `Hostname '${hostname}' resolved to prohibited private or local IP '${record.address}'.`,
+            },
+          };
+        }
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return {
+        valid: false,
+        normalizedUrl: syncResult.normalizedUrl,
+        error: {
+          code: 'SSRF_BLOCKED',
+          message: `DNS resolution failed for '${hostname}': ${msg}`,
+        },
+      };
+    }
+
+    return syncResult;
   }
 }

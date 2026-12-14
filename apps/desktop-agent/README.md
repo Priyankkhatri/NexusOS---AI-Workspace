@@ -156,9 +156,35 @@ The Filesystem Runtime is the first executable tool runtime enabled in Task 03B.
 | `@nexusos/backend`   | Logger infrastructure               |
 | `@nexusos/identity`  | AuthenticatedContext for lease eval |
 | `@nexusos/policy`    | PolicyEvaluator for lease decisions |
+| `playwright`         | Headless Chromium browser engine    |
 | `zod`                | Schema validation                   |
 
-## Not Yet Implemented
+## Browser Runtime (Headless Chromium)
+
+`BrowserRuntime` uses `PlaywrightBrowserEngine` by default, launching isolated
+headless Chromium persistent contexts lazily per session.
+
+### Setup
+
+Install the Chromium browser binary before running the agent or browser integration tests:
+
+```bash
+pnpm run browser:install
+```
+
+In Linux CI environments, install OS dependencies as well:
+
+```bash
+pnpm --filter @nexusos/desktop-agent exec playwright install --with-deps chromium
+```
+
+### Network & Launch Security
+
+- Every session runs in its own isolated persistent `BrowserContext` with `serviceWorkers: 'block'` and WebSockets blocked by default.
+- Requests (documents, frames, subresources, popups, and 3xx redirect `Location` headers) are intercepted via `context.route` and validated with `DomainSecurityService.validateUrlWithDns`, rejecting private/loopback/link-local/metadata IPs and unauthorized domains.
+- **DNS-rebinding limitation:** `validateUrlWithDns` resolves hostnames before Chromium connects to block static DNS-to-private-IP SSRF, but because Chromium opens the underlying TCP socket independently, a zero-TTL rebinding DNS server is not prevented at the socket layer.
+
+## Legacy Module Notes
 
 The following modules from the Desktop Agent EDD are **not** implemented
 yet and are deferred to future phases:

@@ -20,6 +20,7 @@ import { ControlPlaneClient } from '../src/communication/types.js';
 import { InMemoryLocalStateStore } from '../src/state/local-state-store.js';
 import { Logger } from '@nexusos/backend';
 import { BrowserRuntime } from '../src/runtimes/browser/runtime.js';
+import { MockBrowserEngine } from '../src/runtimes/browser/engine.js';
 
 class StubAllowPolicyEvaluator implements PolicyEvaluator {
   async evaluate(request: PolicyDecisionRequest): Promise<PolicyDecisionResult> {
@@ -135,6 +136,15 @@ describe('Task 044 — Local Browser IPC & Host Integration Tests', () => {
       fatal: () => {},
     } as unknown as Logger;
 
+    const mockBrowserRuntime = new BrowserRuntime(
+      leaseBoundary,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      new MockBrowserEngine(),
+    );
+
     agent = new DesktopAgent(
       config,
       identityProvider,
@@ -142,6 +152,27 @@ describe('Task 044 — Local Browser IPC & Host Integration Tests', () => {
       leaseBoundary,
       stateStore,
       baseLogger,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      mockBrowserRuntime,
     );
 
     await agent.start();

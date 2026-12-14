@@ -1,7 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { BrowserSession, BrowserSessionStatus } from '@nexusos/contracts';
+import {
+  BrowserResourceLimits,
+  BrowserSession,
+  BrowserSessionStatus,
+  DEFAULT_BROWSER_RESOURCE_LIMITS,
+} from '@nexusos/contracts';
 
 export interface SessionAccessValidationResult {
   valid: boolean;
@@ -12,6 +17,9 @@ export interface SessionAccessValidationResult {
 
 export class BrowserSessionManager {
   private readonly sessions = new Map<string, BrowserSession>();
+  private readonly sessionAllowedDomains = new Map<string, string[]>();
+
+  constructor(private readonly limits: BrowserResourceLimits = DEFAULT_BROWSER_RESOURCE_LIMITS) {}
 
   /**
    * Creates a new isolated browser session bound to task, workspace, and local profile directory.
@@ -22,6 +30,15 @@ export class BrowserSessionManager {
     storageDir: string,
     tenantId?: string,
   ): BrowserSession {
+    const activeCount = Array.from(this.sessions.values()).filter(
+      (s) => s.status === 'ACTIVE',
+    ).length;
+    if (activeCount >= this.limits.maxConcurrentSessions) {
+      throw new Error(
+        `Concurrent browser session limit (${this.limits.maxConcurrentSessions}) reached.`,
+      );
+    }
+
     const sessionId = `sess_${crypto.randomUUID()}`;
     const profileSubdir = path.join(
       storageDir,
@@ -141,6 +158,18 @@ export class BrowserSessionManager {
     this.sessions.set(sessionId, updated);
   }
 
+  public setSessionAllowedDomains(sessionId: string, allowedDomains: string[] | undefined): void {
+    if (allowedDomains === undefined) {
+      return;
+    }
+    this.sessionAllowedDomains.set(sessionId, [...allowedDomains]);
+  }
+
+  public getSessionAllowedDomains(sessionId: string): string[] | undefined {
+    const domains = this.sessionAllowedDomains.get(sessionId);
+    return domains ? [...domains] : undefined;
+  }
+
   /**
    * Destroys and cleans up browser profile files for a session.
    */
@@ -157,6 +186,7 @@ export class BrowserSessionManager {
     }
 
     this.sessions.delete(sessionId);
+    this.sessionAllowedDomains.delete(sessionId);
     return true;
   }
 
