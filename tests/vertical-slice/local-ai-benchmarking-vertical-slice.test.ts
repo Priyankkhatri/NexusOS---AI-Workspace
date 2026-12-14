@@ -608,6 +608,7 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
     const adapterFactory = new ProviderAdapterFactory();
     const llama = adapterFactory.getAdapter('llamacpp') as LlamaCppAdapter;
     llama.setNativeBackend(mockBackend, 'cuda');
+    adapterFactory.registerCustomAdapter('cpu_fallback', new CpuFallbackAdapter(mockBackend));
 
     const result = await runBenchmark({
       modelId: 'warmup-isolate-model',
