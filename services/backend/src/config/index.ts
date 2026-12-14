@@ -13,6 +13,7 @@ export const BackendConfigSchema = z.object({
   apiPrefix: z.string().default('/v1'),
   databaseUrl: z.string().optional(),
   tasksDbPath: z.string().optional(),
+  dashboardDirectory: z.string().optional(),
   shutdownTimeoutMs: z.coerce.number().int().positive().default(5000),
 });
 
@@ -33,6 +34,7 @@ export function loadBackendConfig(
     apiPrefix: env.API_PREFIX,
     databaseUrl: env.DATABASE_URL,
     tasksDbPath: env.TASKS_DB_PATH ?? env.TASK_DB_PATH,
+    dashboardDirectory: env.DASHBOARD_DIST_DIR ?? env.DASHBOARD_DIR,
     shutdownTimeoutMs: env.SHUTDOWN_TIMEOUT_MS,
   };
 

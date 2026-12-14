@@ -1,4 +1,6 @@
 import http, { IncomingMessage, ServerResponse, Server } from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
 import { BackendConfig } from '../config/index.js';
 import { LifecycleManager, ServiceLifecycleState } from '../lifecycle/index.js';
 import { Logger } from '../observability/logger.js';
@@ -17,7 +19,6 @@ import {
   DelegationQuerySchema,
 } from '@nexusos/contracts';
 import { TaskController, AuthenticatedContextLike } from '../tasks/controller.js';
-import { TaskRepository } from '../tasks/repository.js';
 import { MemoryController } from '../memory/memory-controller.js';
 import { MemoryService } from '../memory/memory-service.js';
 import { IMemoryStore } from '../memory/types.js';
@@ -36,7 +37,6 @@ export type RequestAuthenticator = (req: IncomingMessage, res: ServerResponse) =
 
 export interface BackendAppOptions {
   taskController?: TaskController;
-  taskRepository?: TaskRepository;
   memoryController?: MemoryController;
   memoryService?: MemoryService;
   memoryStore?: IMemoryStore;
@@ -45,10 +45,13 @@ export interface BackendAppOptions {
   authenticator?: RequestAuthenticator;
   streamEventBus?: TenantStreamEventBus;
   sseOptions?: SSEConnectionOptions;
+  dashboardDirectory?: string;
 }
 
 export class BackendApp {
   private server: Server | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private boundPort: number | null = null;
   public readonly lifecycle: LifecycleManager;
   public readonly logger: Logger;
   public readonly database: DatabaseBoundary;
@@ -59,6 +62,7 @@ export class BackendApp {
   public readonly streamEventBus: TenantStreamEventBus;
   private readonly authenticator?: RequestAuthenticator;
   private readonly sseOptions?: SSEConnectionOptions;
+  private readonly dashboardDir?: string;
 
   constructor(
     public readonly config: BackendConfig,
@@ -80,6 +84,8 @@ export class BackendApp {
     this.authenticator = options?.authenticator;
     this.streamEventBus = options?.streamEventBus ?? new TenantStreamEventBus();
     this.sseOptions = options?.sseOptions;
+    const rawDashboardDir = options?.dashboardDirectory ?? config.dashboardDirectory;
+    this.dashboardDir = rawDashboardDir ? path.resolve(rawDashboardDir) : undefined;
 
     // Propagate streamEventBus to controllers/services if not already provided
     if (this.taskController && !this.taskController.getStreamEventBus?.()) {
@@ -240,13 +246,16 @@ export class BackendApp {
 
       // 2. Health Readiness Endpoint
       if (req.method === 'GET' && url.pathname === '/health/readiness') {
-        if (!this.lifecycle.isReady()) {
+        const taskRepo = this.taskController?.getTaskRepository?.();
+        const repoOpen = taskRepo ? taskRepo.isOpen() : true;
+        if (!this.lifecycle.isReady() || !repoOpen) {
           res.statusCode = 503;
           res.setHeader('Content-Type', 'application/json');
           res.end(
             JSON.stringify({
               status: 'UNREADY',
               state: this.lifecycle.getState(),
+              ...(repoOpen ? {} : { reason: 'Task repository is closed or unavailable.' }),
             }),
           );
           return;
@@ -919,7 +928,24 @@ export class BackendApp {
         return;
       }
 
-      // 10. Unhandled endpoint (404)
+      // 10. Optional Static Dashboard Serving (only for non-API, non-health GET/HEAD requests)
+      const isApiOrHealthRoute =
+        url.pathname === '/v1' ||
+        url.pathname.startsWith('/v1/') ||
+        url.pathname.startsWith('/health/');
+
+      if (
+        this.dashboardDir &&
+        !isApiOrHealthRoute &&
+        (req.method === 'GET' || req.method === 'HEAD')
+      ) {
+        const served = this.tryServeStaticDashboard(req.method, url.pathname, res);
+        if (served) {
+          return;
+        }
+      }
+
+      // 11. Unhandled endpoint (404)
       res.statusCode = 404;
       res.setHeader('Content-Type', 'application/json');
       res.end(
@@ -937,39 +963,201 @@ export class BackendApp {
     }
   }
 
+  private tryServeStaticDashboard(
+    method: string,
+    rawPathname: string,
+    res: ServerResponse,
+  ): boolean {
+    if (!this.dashboardDir) return false;
+
+    // Reject encoded traversal, null bytes, or backslashes before/after decoding
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent(rawPathname);
+    } catch {
+      return false;
+    }
+
+    if (
+      decodedPath.includes('\0') ||
+      decodedPath.includes('\\') ||
+      rawPathname.includes('\\') ||
+      decodedPath.split('/').some((seg) => seg === '..')
+    ) {
+      return false;
+    }
+
+    const relativePath = decodedPath === '/' ? 'index.html' : decodedPath.replace(/^\/+/, '');
+    if (!relativePath) {
+      return false;
+    }
+
+    // Never serve hidden dotfiles (.env, .git, etc.) or database files
+    const segments = relativePath.split('/');
+    if (segments.some((seg) => seg.startsWith('.'))) {
+      return false;
+    }
+    const lowerRel = relativePath.toLowerCase();
+    if (
+      lowerRel.endsWith('.db') ||
+      lowerRel.endsWith('.db-wal') ||
+      lowerRel.endsWith('.db-shm') ||
+      lowerRel.endsWith('.sqlite') ||
+      lowerRel.endsWith('.sqlite3')
+    ) {
+      return false;
+    }
+
+    const resolvedRoot = path.resolve(this.dashboardDir);
+    const candidatePath = path.resolve(resolvedRoot, relativePath);
+
+    if (candidatePath !== resolvedRoot && !candidatePath.startsWith(resolvedRoot + path.sep)) {
+      return false;
+    }
+
+    if (!fs.existsSync(candidatePath)) {
+      return false;
+    }
+
+    let realRoot: string;
+    let realCandidate: string;
+    try {
+      realRoot = fs.realpathSync(resolvedRoot);
+      realCandidate = fs.realpathSync(candidatePath);
+    } catch {
+      return false;
+    }
+
+    if (realCandidate !== realRoot && !realCandidate.startsWith(realRoot + path.sep)) {
+      return false;
+    }
+
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(realCandidate);
+    } catch {
+      return false;
+    }
+
+    if (!stat.isFile()) {
+      return false;
+    }
+
+    const ext = path.extname(realCandidate).toLowerCase();
+    const contentTypeMap: Record<string, string> = {
+      '.html': 'text/html; charset=utf-8',
+      '.js': 'application/javascript; charset=utf-8',
+      '.mjs': 'application/javascript; charset=utf-8',
+      '.css': 'text/css; charset=utf-8',
+      '.json': 'application/json; charset=utf-8',
+      '.svg': 'image/svg+xml',
+      '.png': 'image/png',
+      '.jpg': 'image/jpeg',
+      '.jpeg': 'image/jpeg',
+      '.ico': 'image/x-icon',
+      '.woff2': 'font/woff2',
+      '.txt': 'text/plain; charset=utf-8',
+    };
+    const contentType = contentTypeMap[ext];
+    if (!contentType) {
+      return false;
+    }
+
+    const isHashedAsset = relativePath.startsWith('assets/');
+    const cacheControl =
+      ext === '.html'
+        ? 'no-cache, no-store, must-revalidate'
+        : isHashedAsset
+          ? 'public, max-age=31536000, immutable'
+          : 'public, max-age=3600';
+
+    res.statusCode = 200;
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Content-Length', String(stat.size));
+    res.setHeader('Cache-Control', cacheControl);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+
+    if (method === 'HEAD') {
+      res.end();
+      return true;
+    }
+
+    const body = fs.readFileSync(realCandidate);
+    res.end(body);
+    return true;
+  }
+
+  public getBoundPort(): number | null {
+    return this.boundPort;
+  }
+
   public async start(): Promise<Server> {
     this.lifecycle.setState(ServiceLifecycleState.STARTING);
+    this.stopPromise = null;
     await this.database.connect();
 
     this.server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
     });
 
-    await new Promise<void>((resolve, reject) => {
-      this.server?.listen(this.config.port, this.config.host, () => resolve());
-      this.server?.once('error', reject);
-    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error) => {
+          reject(err);
+        };
+        this.server?.once('error', onError);
+        this.server?.listen(this.config.port, this.config.host, () => {
+          this.server?.off('error', onError);
+          resolve();
+        });
+      });
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
+
+    const addr = this.server.address();
+    const actualPort = typeof addr === 'object' && addr ? addr.port : this.config.port;
+    this.boundPort = actualPort;
 
     this.lifecycle.setState(ServiceLifecycleState.HEALTHY);
-    this.logger.info(`Backend service started on ${this.config.host}:${this.config.port}`, {
-      details: { port: this.config.port, nodeEnv: this.config.nodeEnv },
+    this.logger.info(`Backend service started on ${this.config.host}:${actualPort}`, {
+      details: { port: actualPort, nodeEnv: this.config.nodeEnv },
     });
 
     return this.server;
   }
 
   public async stop(): Promise<void> {
+    if (this.stopPromise) {
+      return this.stopPromise;
+    }
+    if (this.lifecycle.getState() === ServiceLifecycleState.STOPPED) {
+      return;
+    }
+
+    this.stopPromise = this.performStop();
+    return this.stopPromise;
+  }
+
+  private async performStop(): Promise<void> {
     this.lifecycle.setState(ServiceLifecycleState.DRAINING);
     this.logger.info('Draining backend service connections for shutdown...');
 
     if (this.server) {
-      if (typeof (this.server as any).closeAllConnections === 'function') {
-        (this.server as any).closeAllConnections();
+      const srv = this.server;
+      this.server = null;
+      if (typeof (srv as any).closeAllConnections === 'function') {
+        (srv as any).closeAllConnections();
       }
-      await new Promise<void>((resolve) => {
-        this.server?.close(() => resolve());
-      });
+      if (srv.listening) {
+        await new Promise<void>((resolve) => {
+          srv.close(() => resolve());
+        });
+      }
     }
+
+    this.boundPort = null;
 
     if (this.memoryController) {
       const store = (this.memoryController.getService() as any)?.store;

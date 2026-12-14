@@ -285,18 +285,8 @@ To bring NexusOS from its current state to a complete, verified, production-read
 
 ### Prompt 3: Developer Lifecycle & Server Orchestration
 
-- **Objective:** Provide standard monorepo scripts and static hosting so operators and developers can launch the full NexusOS stack with a single command.
-- **Scope:**
-  - Add static file serving to `services/backend`: serve compiled `apps/web-dashboard` bundle from `/` or `/ui` when static directory exists.
-  - Configure CORS and WebSocket/SSE proxying for seamless local development.
-  - Add root scripts to `package.json`:
-    - `pnpm dev`: Concurrently runs backend server and dashboard builder in watch mode.
-    - `pnpm start`: Launches the compiled backend and serves the production dashboard.
-- **Constraints:**
-  - No external runtime dependencies beyond existing monorepo tools.
-  - Must work seamlessly across Windows (PowerShell) and POSIX environments.
-- **Verification & Acceptance Criteria:**
-  - Running `pnpm build && pnpm start` opens the backend HTTP server and successfully serves `index.html` and assets on `http://127.0.0.1:3000`.
+- **Objective:** Provide standard monorepo scripts, Vite dashboard bundling, and a real control-plane composition root so operators and developers can launch the full NexusOS stack cleanly.
+- **Status:** **COMPLETE** (Prompt 3). Created `@nexusos/control-plane` (`apps/control-plane/`), configured Vite browser bundling and dev proxy in `apps/web-dashboard`, wired static dashboard serving and readiness checks into `BackendApp`, and added root `dev`, `build`, `build:dashboard`, and `start` scripts with `.env.example`. Note that while `TaskRecord` persistence is durable in SQLite, `NativeApprovalHost`, `AgentDirectoryService`, `DelegationCoordinator`, and `TenantStreamEventBus` remain in-memory.
 
 ---
 

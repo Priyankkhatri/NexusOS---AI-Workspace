@@ -278,6 +278,35 @@ pnpm install
 
 > The lockfile is frozen in CI (`--frozen-lockfile`). Do not run `npm install`; use `pnpm`.
 
+### Running NexusOS (Development & Production)
+
+See [`.env.example`](.env.example) for all configuration variables and [`apps/control-plane/README.md`](apps/control-plane/README.md) for the full composition root architecture, secret generation, and least-privilege policy setup.
+
+#### Development Mode (Composed Control Plane + Vite Dashboard Dev Server)
+
+```bash
+pnpm install
+pnpm run dev
+```
+
+Starts `@nexusos/control-plane` (with disk-backed SQLite task persistence at `data/nexusos-tasks.db` by default) and the `@nexusos/web-dashboard` Vite dev server (proxying `/health/*` and `/v1/*`, including SSE telemetry, to the backend). Both processes stop cleanly on `Ctrl+C`.
+
+#### Production Build & Start
+
+```bash
+# 1. Build all workspace packages, Vite dashboard bundle (apps/web-dashboard/dist/), and control-plane
+pnpm run build
+
+# 2. Configure required production environment variables (never use dev secrets or :memory: DB)
+# Example secret generation:
+#   openssl rand -hex 32   (for IDENTITY_SECRET_KEY, LEASE_SIGNING_SECRET, RECEIPT_VERIFICATION_SECRET)
+#   TASKS_DB_PATH=/var/lib/nexusos/nexusos-tasks.db
+#   POLICY_RULES_JSON='[{"ruleId":"allow-op","actionName":"task:execute","resourceType":"task","requiredRole":"operator","effect":"ALLOW"}]'
+
+# 3. Start the production control-plane (serves API + built dashboard at /)
+NODE_ENV=production pnpm run start
+```
+
 ### Development Commands
 
 ```bash

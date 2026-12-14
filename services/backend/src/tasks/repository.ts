@@ -36,6 +36,7 @@ export interface TaskRepository {
   findAll(tenantId?: string): TaskRecord[];
   getStatusCounts(tenantId: string): TaskStatusCounts;
   findExpiredLeasedTasks(now?: Date): TaskRecord[];
+  isOpen(): boolean;
   close(): void;
 }
 
@@ -595,6 +596,11 @@ export class SqliteTaskRepository implements TaskRepository {
  */
 export class InMemoryTaskRepository implements TaskRepository {
   private readonly tasks = new Map<string, TaskRecord>();
+  private open = true;
+
+  public isOpen(): boolean {
+    return this.open;
+  }
 
   public get(taskId: string): TaskRecord | undefined {
     return this.tasks.get(taskId);
@@ -720,7 +726,7 @@ export class InMemoryTaskRepository implements TaskRepository {
   }
 
   public close(): void {
-    // no-op for in-memory
+    this.open = false;
   }
 }
 
