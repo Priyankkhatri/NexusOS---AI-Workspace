@@ -172,6 +172,13 @@ export class BrowserRuntime {
         if (!isSensitive) {
           const inspected = await this.engine.inspectElement(session, request.selector);
           if (inspected.found) {
+            const isNativeSubmitClick =
+              request.actionType === 'click' &&
+              (inspected.isSubmitControl === true ||
+                (inspected.tagName === 'input' &&
+                  (inspected.inputType === 'submit' || inspected.inputType === 'image')) ||
+                (inspected.tagName === 'button' && inspected.inputType === 'submit'));
+
             const inspectedText = [
               inspected.inputType,
               inspected.name,
@@ -179,11 +186,16 @@ export class BrowserRuntime {
               inspected.ariaLabel,
               inspected.placeholder,
               inspected.textContent,
-              inspected.formAction,
+              inspected.effectiveFormAction ?? inspected.formAction,
+              inspected.effectiveFormMethod ?? inspected.formMethod,
             ]
               .filter(Boolean)
               .join(' ');
-            if (inspected.inputType === 'password' || sensitiveRegex.test(inspectedText)) {
+            if (
+              isNativeSubmitClick ||
+              inspected.inputType === 'password' ||
+              sensitiveRegex.test(inspectedText)
+            ) {
               isSensitive = true;
             }
           }

@@ -130,6 +130,7 @@ describe('Task 068/Prompt 4 — Real Headless Chromium Integration Suite', () =>
   let runtime: BrowserRuntime;
   let leaseBoundary: ExecutionLeaseBoundary;
   let lastUploadedPayload = '';
+  let formSubmitHits = 0;
   const downloadBytes = Buffer.from('NEXUSOS_REAL_CHROMIUM_DOWNLOAD_PAYLOAD_2026\n', 'utf8');
 
   before(async () => {
@@ -223,6 +224,33 @@ describe('Task 068/Prompt 4 — Real Headless Chromium Integration Suite', () =>
           res.writeHead(200, { 'Content-Type': 'text/plain' });
           res.end('OK');
         });
+        return;
+      }
+
+      if (reqUrl === '/click-submit-test') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(`<!DOCTYPE html>
+<html>
+<head><title>Click Submit Guard</title></head>
+<body>
+  <div id="click-state">Ready</div>
+  <form id="innocuous-form" action="/save-entry" method="POST">
+    <input id="plain-note" name="note" type="text" placeholder="Note" />
+    <button id="continue" type="submit">Continue</button>
+    <button id="implicit-save">Save</button>
+    <input id="input-go" type="submit" value="Go" />
+    <input id="input-img" type="image" alt="Proceed" />
+    <button id="helper-btn" type="button" onclick="document.getElementById('click-state').textContent = 'Helper Clicked';">Helper</button>
+  </form>
+</body>
+</html>`);
+        return;
+      }
+
+      if (reqUrl === '/save-entry') {
+        formSubmitHits++;
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end('<!DOCTYPE html><html><body>Submitted</body></html>');
         return;
       }
 
@@ -443,6 +471,93 @@ describe('Task 068/Prompt 4 — Real Headless Chromium Integration Suite', () =>
       ssrfRes.result.error?.code === 'PROHIBITED_DESTINATION' ||
         ssrfRes.result.error?.code === 'SSRF_BLOCKED',
     );
+
+    await runtime.clearSession({ sessionId: session.sessionId }, ctx);
+  });
+
+  it('blocks native form submission through click actions on innocuous submit controls while allowing non-submit buttons and fields', async () => {
+    formSubmitHits = 0;
+    const taskId = crypto.randomUUID();
+    const tenantId = crypto.randomUUID();
+    const workspaceId = crypto.randomUUID();
+    const lease = createSignedLease(taskId, tenantId);
+    const ctx = { lease, allowedRoots: [tmpDir] };
+
+    const session = runtime.sessionManager.createSession(taskId, workspaceId, tmpDir, tenantId);
+    const targetUrl = `${baseUrl}/click-submit-test`;
+    const nav = await runtime.navigate(
+      {
+        sessionId: session.sessionId,
+        url: targetUrl,
+        allowedDomains: ['127.0.0.1'],
+      },
+      ctx,
+    );
+    assert.equal(nav.result.success, true, JSON.stringify(nav.result.error));
+
+    // 1. <button id="continue" type="submit">Continue</button> clicked with actionType: 'click'
+    const btnSubmit = await runtime.interactForm(
+      { sessionId: session.sessionId, selector: '#continue', actionType: 'click' },
+      ctx,
+    );
+    assert.equal(btnSubmit.result.success, false);
+    assert.equal(btnSubmit.result.humanInterventionRequired, true);
+    assert.equal(btnSubmit.result.receipt?.status, 'INTERVENTION_REQUIRED');
+
+    // 2. <button id="implicit-save">Save</button> (omitted type inside form) clicked
+    const implicitBtn = await runtime.interactForm(
+      { sessionId: session.sessionId, selector: '#implicit-save', actionType: 'click' },
+      ctx,
+    );
+    assert.equal(implicitBtn.result.success, false);
+    assert.equal(implicitBtn.result.humanInterventionRequired, true);
+    assert.equal(implicitBtn.result.receipt?.status, 'INTERVENTION_REQUIRED');
+
+    // 3. <input type="submit"> and <input type="image"> clicked
+    const inputSubmit = await runtime.interactForm(
+      { sessionId: session.sessionId, selector: '#input-go', actionType: 'click' },
+      ctx,
+    );
+    assert.equal(inputSubmit.result.success, false);
+    assert.equal(inputSubmit.result.humanInterventionRequired, true);
+    assert.equal(inputSubmit.result.receipt?.status, 'INTERVENTION_REQUIRED');
+
+    const inputImage = await runtime.interactForm(
+      { sessionId: session.sessionId, selector: '#input-img', actionType: 'click' },
+      ctx,
+    );
+    assert.equal(inputImage.result.success, false);
+    assert.equal(inputImage.result.humanInterventionRequired, true);
+    assert.equal(inputImage.result.receipt?.status, 'INTERVENTION_REQUIRED');
+
+    // Server-side endpoint must have received zero requests and page must not have navigated
+    assert.equal(formSubmitHits, 0);
+    assert.equal(runtime.sessionManager.getSession(session.sessionId)?.activeUrl, targetUrl);
+
+    // 4. Normal <button type="button"> inside the same form remains clickable
+    const helperClick = await runtime.interactForm(
+      { sessionId: session.sessionId, selector: '#helper-btn', actionType: 'click' },
+      ctx,
+    );
+    assert.equal(helperClick.result.success, true, JSON.stringify(helperClick.result));
+    const clickState = await runtime.extractContent(
+      { sessionId: session.sessionId, selector: '#click-state' },
+      ctx,
+    );
+    assert.equal(clickState.result.data?.trim(), 'Helper Clicked');
+
+    // 5. Normal non-sensitive text field remains fillable
+    const fillNote = await runtime.interactForm(
+      {
+        sessionId: session.sessionId,
+        selector: '#plain-note',
+        actionType: 'fill',
+        value: 'safe-note-value',
+      },
+      ctx,
+    );
+    assert.equal(fillNote.result.success, true, JSON.stringify(fillNote.result));
+    assert.equal(formSubmitHits, 0);
 
     await runtime.clearSession({ sessionId: session.sessionId }, ctx);
   });

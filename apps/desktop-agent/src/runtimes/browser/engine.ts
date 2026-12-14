@@ -26,8 +26,12 @@ export interface BrowserEngineElementInspection {
   ariaLabel?: string;
   placeholder?: string;
   textContent?: string;
+  hasForm?: boolean;
+  isSubmitControl?: boolean;
   formAction?: string;
   formMethod?: string;
+  effectiveFormAction?: string;
+  effectiveFormMethod?: string;
 }
 
 export interface BrowserEngineInteractResult {
@@ -507,17 +511,37 @@ export class PlaywrightBrowserEngine implements BrowserEngine {
         if (forLabel) labelText = forLabel.textContent ?? '';
       }
 
+      const tagName = domEl.tagName.toLowerCase();
+      const rawTypeAttr = domEl.getAttribute('type')?.trim().toLowerCase();
+      const inputType = domEl.type ? String(domEl.type).toLowerCase() : rawTypeAttr;
+      const hasForm = Boolean(form || domEl.getAttribute('form'));
+      const isSubmitControl =
+        (tagName === 'input' && (inputType === 'submit' || inputType === 'image')) ||
+        (tagName === 'button' &&
+          (inputType === 'submit' || (hasForm && (!rawTypeAttr || rawTypeAttr === 'submit'))));
+      const effectiveFormAction =
+        domEl.getAttribute('formaction') ?? form?.getAttribute('action') ?? undefined;
+      const effectiveFormMethod = (
+        domEl.getAttribute('formmethod') ??
+        form?.getAttribute('method') ??
+        undefined
+      )?.toLowerCase();
+
       return {
         found: true,
-        tagName: domEl.tagName.toLowerCase(),
-        inputType: domEl.type ? String(domEl.type).toLowerCase() : undefined,
+        tagName,
+        inputType,
         name: domEl.name || domEl.getAttribute('name') || undefined,
         id: domEl.id || undefined,
         ariaLabel: labelText.trim() || undefined,
         placeholder: domEl.placeholder || domEl.getAttribute('placeholder') || undefined,
         textContent: (domEl.textContent ?? '').trim().slice(0, 200) || undefined,
+        hasForm,
+        isSubmitControl,
         formAction: form?.getAttribute('action') ?? undefined,
-        formMethod: form?.getAttribute('method') ?? undefined,
+        formMethod: form?.getAttribute('method')?.toLowerCase() ?? undefined,
+        effectiveFormAction,
+        effectiveFormMethod,
       };
     });
   }
