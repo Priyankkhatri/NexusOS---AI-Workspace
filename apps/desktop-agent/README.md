@@ -156,6 +156,7 @@ The Filesystem Runtime is the first executable tool runtime enabled in Task 03B.
 | `@nexusos/backend`   | Logger infrastructure               |
 | `@nexusos/identity`  | AuthenticatedContext for lease eval |
 | `@nexusos/policy`    | PolicyEvaluator for lease decisions |
+| `node-llama-cpp`     | Native GGUF inference engine        |
 | `playwright`         | Headless Chromium browser engine    |
 | `zod`                | Schema validation                   |
 
@@ -183,6 +184,33 @@ pnpm --filter @nexusos/desktop-agent exec playwright install --with-deps chromiu
 - Every session runs in its own isolated persistent `BrowserContext` with `serviceWorkers: 'block'` and WebSockets blocked by default.
 - Requests (documents, frames, subresources, popups, and 3xx redirect `Location` headers) are intercepted via `context.route` and validated with `DomainSecurityService.validateUrlWithDns`, rejecting private/loopback/link-local/metadata IPs and unauthorized domains.
 - **DNS-rebinding limitation:** `validateUrlWithDns` resolves hostnames before Chromium connects to block static DNS-to-private-IP SSRF, but because Chromium opens the underlying TCP socket independently, a zero-TTL rebinding DNS server is not prevented at the socket layer.
+
+## Local AI Runtime (Native GGUF)
+
+### Execution Engines & Supported Combinations
+
+- **Native GGUF (`llamacpp`, `cpu_fallback`)**: Powered by `node-llama-cpp` (`NodeLlamaCppBackend`). Supports `.gguf` quantized weights (`Q4_0`, `Q4_K_M`, `Q5_0`, `Q5_K_M`, `Q8_0`, `FP16`, `FP32`, `INT8`, `INT4`).
+  - `llamacpp` applies `InferenceExecutionPlan.placement.gpuLayers` from `VramOffloader` (supporting `cuda`, `vulkan`, `metal`, or `cpu` when detected by the native runtime).
+  - `cpu_fallback` executes the same real `node-llama-cpp` engine with `gpuLayers = 0` (`backend: 'cpu'`), never returning synthetic text.
+- **Local Loopback Provider APIs (`ollama`, `lmstudio`)**: Issue real loopback-only HTTP streaming requests (`http://127.0.0.1:11434` and `http://127.0.0.1:1234`) and fail closed with `PROVIDER_OFFLINE` when unreachable.
+- **ONNX (`onnx`)**: Fail-closed (`NATIVE_ENGINE_UNAVAILABLE`) unless an autoregressive ONNX generative backend with tokenizer is explicitly attached.
+- **Test-only mocks**: Unit and conformance tests may inject `INativeEngineBackend` mocks; production `DesktopAgent` composition defaults to `NodeLlamaCppBackend`.
+
+### Model Storage, Integrity & Hardware Governance
+
+- Models are stored under `<baseDir>/models/` (default `.nexus-local-ai/models/`) and validated by `ModelCacheManager.resolveSafePath()`.
+- Immediately before native loading, `ModelRuntimeManager` re-verifies the file's SHA-256 digest against the catalog artifact (quarantining mismatches) and reads GGUF header metadata (`readGgufFileInfo`) for real layer counts.
+- `DefaultHardwareSampler` probes `nvidia-smi` and `node-llama-cpp` GPU state; if no GPU is present, it returns `[]` (CPU-only) without fabricating VRAM.
+- `ResourceGovernor` and `VramOffloader` enforce `70%` system RAM, `80%` GPU VRAM, available free memory headroom, `2` concurrent inferences, `128 KB` prompt limit, `8,192` output tokens, `1 MB` output text, and `120s` inference timeout (`AbortSignal` + deadline).
+- Active models are reference-counted (`activeRefs`), preventing unload during inference and disposing all native handles on `LocalAiRuntime.shutdown()`.
+
+### Running a Real GGUF Smoke Test
+
+Set `NEXUSOS_TEST_GGUF_PATH` to a local verified `.gguf` file and run:
+
+```bash
+NEXUSOS_TEST_GGUF_PATH=/path/to/model.gguf node --import tsx/esm --test apps/desktop-agent/tests/local-ai-gguf-smoke.test.ts
+```
 
 ## Legacy Module Notes
 

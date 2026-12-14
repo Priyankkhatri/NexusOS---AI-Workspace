@@ -20,6 +20,10 @@ import { ControlPlaneClient } from '../src/communication/types.js';
 import { InMemoryLocalStateStore } from '../src/state/local-state-store.js';
 import { Logger } from '@nexusos/backend';
 import { LocalAiRuntime } from '../src/runtimes/local-ai/runtime.js';
+import {
+  CpuFallbackAdapter,
+  INativeEngineBackend,
+} from '../src/runtimes/local-ai/provider-adapters.js';
 import { RuntimeCategory } from '../src/registry/runtime-registry.js';
 import { AgentLifecycleState } from '../src/lifecycle/index.js';
 
@@ -137,6 +141,65 @@ describe('Task 046 — Local AI Host IPC & Integration Tests', () => {
     );
 
     await agent.start();
+
+    const mockBackend: INativeEngineBackend = {
+      async *execute(request) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'IPC native mock chunk',
+          tokenCount: 4,
+          isFinal: false,
+          redacted: false,
+        };
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 1,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    };
+    agent.modelRuntimeManager.adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter(mockBackend),
+    );
+    agent.modelRuntimeManager.hardwareDetector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const ipcWeights = Buffer.from('IPC_TEST_GGUF', 'utf8');
+    const ipcSha = crypto.createHash('sha256').update(ipcWeights).digest('hex');
+    const ipcModelsDir = path.join(
+      agent.modelRuntimeManager.modelCacheManager['baseDir'],
+      'models',
+    );
+    fs.mkdirSync(ipcModelsDir, { recursive: true });
+    for (const mid of ['phi-3-mini', 'llama3-8b-q4']) {
+      const fpath = path.join(ipcModelsDir, `${mid}.gguf`);
+      fs.writeFileSync(fpath, ipcWeights);
+      agent.modelRuntimeManager.modelCacheManager['catalog'].set(mid, {
+        modelId: mid,
+        name: mid,
+        provider: 'cpu_fallback',
+        sha256: ipcSha,
+        fileSizeBytes: ipcWeights.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: fpath,
+        state: 'Installed',
+      });
+    }
   });
 
   afterEach(async () => {

@@ -5,12 +5,21 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { ModelRuntimeManager } from '../src/runtimes/local-ai/model-runtime-manager.js';
-import { InferenceRequest } from '../src/runtimes/local-ai/types.js';
+import { HardwareDetector, IHardwareSampler } from '../src/runtimes/local-ai/hardware-detector.js';
+import {
+  CpuFallbackAdapter,
+  INativeEngineBackend,
+  LlamaCppAdapter,
+  ProviderAdapterFactory,
+} from '../src/runtimes/local-ai/provider-adapters.js';
+import { InferenceRequest, ModelArtifact } from '../src/runtimes/local-ai/types.js';
 
 describe('Task 03T — ModelRuntimeManager Integration Tests', () => {
   let tmpDir: string;
   let leaseBoundary: never;
   let manager: ModelRuntimeManager;
+  let modelPath: string;
+  let modelSha256: string;
 
   const validLeaseHeader = {
     leaseId: 'lease-uuid-1',
@@ -33,8 +42,92 @@ describe('Task 03T — ModelRuntimeManager Integration Tests', () => {
       },
     } as never;
 
-    manager = new ModelRuntimeManager(leaseBoundary, tmpDir);
+    const sampler: IHardwareSampler = {
+      sampleGpuAdapters: async () => [],
+      sampleNpuPresence: async () => false,
+      sampleThermalState: async () => 'normal',
+    };
+    const hardwareDetector = new HardwareDetector(sampler, 0);
+    hardwareDetector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+
+    const mockBackend: INativeEngineBackend = {
+      async *execute(request, _model, _plan, signal) {
+        if (signal?.aborted) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: '',
+            tokenCount: 0,
+            isFinal: true,
+            finishReason: 'cancel',
+            redacted: false,
+          };
+          return;
+        }
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'Verified native chunk',
+          tokenCount: 3,
+          isFinal: false,
+          redacted: false,
+        };
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 1,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    };
+
+    const adapterFactory = new ProviderAdapterFactory();
+    adapterFactory.registerCustomAdapter('cpu_fallback', new CpuFallbackAdapter(mockBackend));
+    adapterFactory.registerCustomAdapter(
+      'llamacpp',
+      new LlamaCppAdapter('http://127.0.0.1:8080', mockBackend),
+    );
+
+    manager = new ModelRuntimeManager(
+      leaseBoundary,
+      tmpDir,
+      hardwareDetector,
+      undefined,
+      undefined,
+      adapterFactory,
+    );
     await manager.initialize();
+
+    const modelContent = Buffer.from('GGUF_TEST_WEIGHTS_CONTENT', 'utf8');
+    modelSha256 = crypto.createHash('sha256').update(modelContent).digest('hex');
+    modelPath = path.join(tmpDir, 'models', 'phi-3-mini.gguf');
+    fs.writeFileSync(modelPath, modelContent);
+
+    const artifact: ModelArtifact = {
+      modelId: 'phi-3-mini',
+      name: 'Phi-3 Mini',
+      provider: 'llamacpp',
+      sha256: modelSha256,
+      fileSizeBytes: modelContent.length,
+      format: 'gguf',
+      quantization: 'Q4_K_M',
+      contextWindowTokens: 2048,
+      storagePath: modelPath,
+      state: 'Installed',
+    };
+    manager.modelCacheManager['catalog'].set(artifact.modelId, artifact);
   });
 
   afterEach(async () => {
@@ -67,8 +160,8 @@ describe('Task 03T — ModelRuntimeManager Integration Tests', () => {
     }
 
     assert.ok(chunks.length > 0);
-    assert.equal(chunks[chunks.length - 1].isFinal, true);
-    assert.equal(chunks[chunks.length - 1].finishReason, 'stop');
+    assert.equal(chunks[chunks.length - 1]!.isFinal, true);
+    assert.equal(chunks[chunks.length - 1]!.finishReason, 'stop');
     assert.equal(manager.getInferenceState(req.requestId), 'Completed');
   });
 
@@ -96,7 +189,7 @@ describe('Task 03T — ModelRuntimeManager Integration Tests', () => {
     }
 
     assert.ok(chunks.length > 0);
-    assert.equal(chunks[chunks.length - 1].finishReason, 'cancel');
+    assert.equal(chunks[chunks.length - 1]!.finishReason, 'cancel');
     assert.equal(manager.getInferenceState(req.requestId), 'Canceled');
   });
 

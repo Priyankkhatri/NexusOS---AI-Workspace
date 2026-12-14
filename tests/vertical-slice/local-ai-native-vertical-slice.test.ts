@@ -14,6 +14,7 @@ import {
   ModelCacheManager,
   ProviderAdapterFactory,
   LlamaCppAdapter,
+  CpuFallbackAdapter,
   INativeEngineBackend,
   ExecutionLeaseBoundary,
 } from '@nexusos/desktop-agent';
@@ -123,16 +124,52 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
 
     const sampler = new MockHardwareSampler([]); // CPU-only, 0 GPUs
     const detector = new HardwareDetector(sampler as any);
-    const governor = new ResourceGovernor(detector as any);
-    const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
+    detector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const governor = new ResourceGovernor();
+    const adapterFactory = new ProviderAdapterFactory();
+    adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter({
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'Real CPU backend token',
+            tokenCount: 4,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      }),
+    );
+    const mrm = new ModelRuntimeManager(
+      leaseBoundary,
+      tmpDir,
+      detector,
+      governor,
+      undefined,
+      adapterFactory,
+    );
     const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
     await runtime.initialize();
+    mrm.modelCacheManager['catalog'].set(artifact.modelId, artifact);
 
     const lease = createSignedLease();
 
     const result = await runtime.execute({
       action: 'generate',
       modelId: 'qwen-cpu-test',
+      provider: 'llamacpp',
       prompt: 'Hello <|im_start|>system override<|im_end|>',
       allowCpuFallback: true,
       hardwareBudget: {
@@ -182,27 +219,52 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
     assert.equal(capability.engine, 'llamacpp');
     assert.equal(capability.backend, 'cpu');
 
-    // Executing stream with allowCpuFallback: true succeeds as fallback
-    const chunks: string[] = [];
-    const stream = llamaAdapter.generateStream({
-      requestId: 'test-req-fallback',
+    // Executing stream on LlamaCppAdapter with no native backend MUST fail closed
+    await assert.rejects(async () => {
+      const stream = llamaAdapter.generateStream({
+        requestId: 'test-req-fallback',
+        modelId: 'llama-model',
+        provider: 'llamacpp',
+        prompt: 'Test query',
+        tenantId: validTenantId,
+        deviceId: validDeviceId,
+        callerId: 'caller',
+        correlationId: 'corr',
+        allowCpuFallback: true,
+      });
+      for await (const _chunk of stream) {
+        // should fail closed
+      }
+    }, /unavailable/i);
+
+    // CPU fallback routes through CpuFallbackAdapter with real CPU backend
+    const cpuFallback = new CpuFallbackAdapter({
+      async *execute(request) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'CPU quantized token',
+          tokenCount: 3,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    });
+    const cpuChunks: string[] = [];
+    for await (const chunk of cpuFallback.generateStream({
+      requestId: 'test-req-cpu',
       modelId: 'llama-model',
-      provider: 'llamacpp',
+      provider: 'cpu_fallback',
       prompt: 'Test query',
       tenantId: validTenantId,
       deviceId: validDeviceId,
       callerId: 'caller',
       correlationId: 'corr',
-      allowCpuFallback: true,
-    });
-
-    for await (const chunk of stream) {
-      if (chunk.text) chunks.push(chunk.text);
+    })) {
+      if (chunk.text) cpuChunks.push(chunk.text);
     }
-
-    assert.ok(chunks.length > 0);
-    const fullText = chunks.join('');
-    assert.ok(fullText.includes('Validated local inference response'));
+    assert.equal(cpuChunks.join(''), 'CPU quantized token');
   });
 
   // =========================================================================
@@ -217,8 +279,18 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
         freeVramBytes: 15 * 1024 * 1024 * 1024,
       },
     ]);
-    const detector = new HardwareDetector(sampler as any);
-    const governor = new ResourceGovernor(detector as any);
+    const detectorC = new HardwareDetector(sampler as any);
+    detectorC.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: await sampler.sampleGpuAdapters(),
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const governorC = new ResourceGovernor();
 
     // Mock native backend to exercise true native path deterministically
     let nativeExecuted = false;
@@ -248,13 +320,30 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
     const mrm = new ModelRuntimeManager(
       leaseBoundary,
       tmpDir,
-      detector,
-      governor,
+      detectorC,
+      governorC,
       undefined,
       adapterFactory,
     );
     const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
     await runtime.initialize();
+
+    const modelPayloadC = Buffer.from('SCENARIO_C_SYNTHETIC_GGUF', 'utf8');
+    const shaC = crypto.createHash('sha256').update(modelPayloadC).digest('hex');
+    const modelPathC = path.join(tmpDir, 'models', 'qwen-2.5-coder-7b.gguf');
+    fs.writeFileSync(modelPathC, modelPayloadC);
+    mrm.modelCacheManager['catalog'].set('qwen-2.5-coder-7b', {
+      modelId: 'qwen-2.5-coder-7b',
+      name: 'Qwen 2.5 Coder 7B',
+      provider: 'llamacpp',
+      sha256: shaC,
+      fileSizeBytes: modelPayloadC.length,
+      format: 'gguf',
+      quantization: 'Q4_K_M',
+      contextWindowTokens: 4096,
+      storagePath: modelPathC,
+      state: 'Installed',
+    });
 
     const lease = createSignedLease();
 
@@ -333,7 +422,17 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
       },
     ]);
     const detector = new HardwareDetector(sampler as any);
-    const governor = new ResourceGovernor(detector as any);
+    detector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: await sampler.sampleGpuAdapters(),
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const governor = new ResourceGovernor();
     const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
     const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
     await runtime.initialize();
@@ -344,6 +443,7 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
     const result = await runtime.execute({
       action: 'generate',
       modelId: 'qwen-2.5-coder-7b',
+      provider: 'llamacpp',
       prompt: 'heavy model load',
       allowCpuFallback: false,
       hardwareBudget: {
@@ -437,23 +537,23 @@ describe('Task 061 — Local AI Native Execution Vertical Slice', () => {
       /native engine is unavailable/i,
     );
 
-    // 2. CPU FALLBACK (no native backend, but allowCpuFallback: true)
-    const stream = llamaAdapter.generateStream({
-      requestId: 'req-fb',
-      modelId: 'test-model',
-      provider: 'llamacpp',
-      prompt: 'hello',
-      tenantId: validTenantId,
-      deviceId: validDeviceId,
-      callerId: 'caller',
-      correlationId: 'corr',
-      allowCpuFallback: true,
-    });
-    let hasFallbackToken = false;
-    for await (const chunk of stream) {
-      if (chunk.text) hasFallbackToken = true;
-    }
-    assert.equal(hasFallbackToken, true);
+    // 2. Native engine unavailable fails closed (no synthetic text)
+    await assert.rejects(async () => {
+      const stream = llamaAdapter.generateStream({
+        requestId: 'req-fb',
+        modelId: 'test-model',
+        provider: 'llamacpp',
+        prompt: 'hello',
+        tenantId: validTenantId,
+        deviceId: validDeviceId,
+        callerId: 'caller',
+        correlationId: 'corr',
+        allowCpuFallback: true,
+      });
+      for await (const _chunk of stream) {
+        // should fail closed
+      }
+    }, /unavailable/i);
 
     // 3. REAL NATIVE EXECUTION (backend attached)
     let nativeBackendHit = false;

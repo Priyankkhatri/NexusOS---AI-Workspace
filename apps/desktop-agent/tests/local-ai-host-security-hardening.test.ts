@@ -19,6 +19,10 @@ import { AgentIdentityProvider } from '../src/identity/agent-identity.js';
 import { ControlPlaneClient } from '../src/communication/types.js';
 import { InMemoryLocalStateStore } from '../src/state/local-state-store.js';
 import { Logger } from '@nexusos/backend';
+import {
+  CpuFallbackAdapter,
+  INativeEngineBackend,
+} from '../src/runtimes/local-ai/provider-adapters.js';
 import { RuntimeCategory } from '../src/registry/runtime-registry.js';
 import { PluginExecutionPolicy } from '../src/runtimes/plugin/policy.js';
 import { validateLoopbackEndpoint } from '../src/runtimes/local-ai/provider-adapters.js';
@@ -163,6 +167,65 @@ describe('Task 046 — Local AI Host Security Hardening (046-SEC-01 to 046-SEC-1
     );
 
     await agent.start();
+
+    const mockBackend: INativeEngineBackend = {
+      async *execute(request) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'Safe token with sk-1234567890abcdef1234567890abcdef secret redacted',
+          tokenCount: 5,
+          isFinal: false,
+          redacted: false,
+        };
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 1,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    };
+    agent.modelRuntimeManager.adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter(mockBackend),
+    );
+    agent.modelRuntimeManager.hardwareDetector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const secWeights = Buffer.from('SEC_TEST_GGUF', 'utf8');
+    const secSha = crypto.createHash('sha256').update(secWeights).digest('hex');
+    const secModelsDir = path.join(
+      agent.modelRuntimeManager.modelCacheManager['baseDir'],
+      'models',
+    );
+    fs.mkdirSync(secModelsDir, { recursive: true });
+    for (const mid of ['phi-3-mini', 'llama3-8b-q4']) {
+      const fpath = path.join(secModelsDir, `${mid}.gguf`);
+      fs.writeFileSync(fpath, secWeights);
+      agent.modelRuntimeManager.modelCacheManager['catalog'].set(mid, {
+        modelId: mid,
+        name: mid,
+        provider: 'cpu_fallback',
+        sha256: secSha,
+        fileSizeBytes: secWeights.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: fpath,
+        state: 'Installed',
+      });
+    }
   });
 
   afterEach(async () => {

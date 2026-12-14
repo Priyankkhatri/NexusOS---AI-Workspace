@@ -477,6 +477,7 @@ describe('Task 065 — Local-AI Model Manifest Security Hardening Suite', () => 
         npuPresent: false,
         thermalState: 'normal' as const,
         totalRamBytes: 32 * 1024 * 1024 * 1024,
+        freeRamBytes: 24 * 1024 * 1024 * 1024,
         cpuCores: 8,
         cpuArch: 'x64',
       };
@@ -510,6 +511,7 @@ describe('Task 065 — Local-AI Model Manifest Security Hardening Suite', () => 
         npuPresent: false,
         thermalState: 'normal' as const,
         totalRamBytes: 8 * 1024 * 1024 * 1024,
+        freeRamBytes: 6 * 1024 * 1024 * 1024,
         cpuCores: 8,
         cpuArch: 'x64',
       };

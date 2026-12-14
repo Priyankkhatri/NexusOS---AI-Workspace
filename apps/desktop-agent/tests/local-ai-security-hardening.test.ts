@@ -6,7 +6,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { ModelCacheManager } from '../src/runtimes/local-ai/model-cache-manager.js';
 import { ModelRuntimeManager } from '../src/runtimes/local-ai/model-runtime-manager.js';
-import { validateLoopbackEndpoint } from '../src/runtimes/local-ai/provider-adapters.js';
+import {
+  CpuFallbackAdapter,
+  INativeEngineBackend,
+  validateLoopbackEndpoint,
+} from '../src/runtimes/local-ai/provider-adapters.js';
 import { ResourceGovernor } from '../src/runtimes/local-ai/resource-governor.js';
 import { InferenceRequest, InferenceRequestSchema } from '../src/runtimes/local-ai/types.js';
 
@@ -38,6 +42,58 @@ describe('Task 03T — Local AI Runtime Security Hardening Regression Tests', ()
 
     manager = new ModelRuntimeManager(leaseBoundary, tmpDir);
     await manager.initialize();
+
+    const mockBackend: INativeEngineBackend = {
+      async *execute(request) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'Text-only response',
+          tokenCount: 3,
+          isFinal: false,
+          redacted: false,
+        };
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 1,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    };
+    manager.adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter(mockBackend),
+    );
+    manager.hardwareDetector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const weights = Buffer.from('TEST_WEIGHTS_SH', 'utf8');
+    const sha = crypto.createHash('sha256').update(weights).digest('hex');
+    const modelFile = path.join(tmpDir, 'models', 'phi-3-mini.gguf');
+    fs.writeFileSync(modelFile, weights);
+    manager.modelCacheManager['catalog'].set('phi-3-mini', {
+      modelId: 'phi-3-mini',
+      name: 'Phi-3 Mini',
+      provider: 'cpu_fallback',
+      sha256: sha,
+      fileSizeBytes: weights.length,
+      format: 'gguf',
+      quantization: 'Q4_K_M',
+      contextWindowTokens: 2048,
+      storagePath: modelFile,
+      state: 'Installed',
+    });
   });
 
   afterEach(async () => {
@@ -178,6 +234,32 @@ describe('Task 03T — Local AI Runtime Security Hardening Regression Tests', ()
       mockAdapterFactory,
     );
     await customManager.initialize();
+    customManager.hardwareDetector.getProfile = async () => ({
+      cpuArch: 'x64',
+      cpuCores: 8,
+      totalRamBytes: 16 * 1024 * 1024 * 1024,
+      freeRamBytes: 12 * 1024 * 1024 * 1024,
+      gpuAdapters: [],
+      hasNpu: false,
+      thermalState: 'normal',
+      sampledAt: Date.now(),
+    });
+    const sh4Weights = Buffer.from('TEST_WEIGHTS_SH4', 'utf8');
+    const sh4Sha = crypto.createHash('sha256').update(sh4Weights).digest('hex');
+    const sh4File = path.join(tmpDir, 'models', 'phi-3-mini.gguf');
+    fs.writeFileSync(sh4File, sh4Weights);
+    customManager.modelCacheManager['catalog'].set('phi-3-mini', {
+      modelId: 'phi-3-mini',
+      name: 'Phi-3 Mini',
+      provider: 'cpu_fallback',
+      sha256: sh4Sha,
+      fileSizeBytes: sh4Weights.length,
+      format: 'gguf',
+      quantization: 'Q4_K_M',
+      contextWindowTokens: 2048,
+      storagePath: sh4File,
+      state: 'Installed',
+    });
 
     const chunks = [];
     for await (const chunk of customManager.executeInference(req)) {

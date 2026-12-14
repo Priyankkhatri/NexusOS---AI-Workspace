@@ -28,11 +28,13 @@ export class DefaultHardwareSampler implements IHardwareSampler {
                 const freeMatch = parts[2]!.match(/^(\d+)/);
                 const totalMb = totalMatch ? parseInt(totalMatch[1]!, 10) : 0;
                 const freeMb = freeMatch ? parseInt(freeMatch[1]!, 10) : 0;
-                gpus.push({
-                  name,
-                  vramBytes: totalMb * 1024 * 1024,
-                  freeVramBytes: freeMb * 1024 * 1024,
-                });
+                if (totalMb > 0) {
+                  gpus.push({
+                    name,
+                    vramBytes: totalMb * 1024 * 1024,
+                    freeVramBytes: freeMb * 1024 * 1024,
+                  });
+                }
               }
             }
             if (gpus.length > 0) return gpus;
@@ -41,17 +43,36 @@ export class DefaultHardwareSampler implements IHardwareSampler {
           // nvidia-smi unavailable or timed out
         }
       }
+
+      // Fallback probe via node-llama-cpp (detects Vulkan / Metal / CUDA without nvidia-smi)
+      try {
+        const { getLlama } = await import('node-llama-cpp');
+        const llama = await getLlama({ gpu: 'auto' });
+        try {
+          if (llama.gpu) {
+            const vram = await llama.getVramState();
+            if (vram && typeof vram.total === 'number' && vram.total > 0) {
+              return [
+                {
+                  name: `Llama Native GPU (${String(llama.gpu)})`,
+                  vramBytes: vram.total,
+                  freeVramBytes: Math.max(0, Math.min(vram.total, vram.free ?? 0)),
+                },
+              ];
+            }
+          }
+        } finally {
+          await llama.dispose();
+        }
+      } catch {
+        // Native GPU probe unavailable; report CPU-only
+      }
     } catch {
-      // Fallback
+      // Probe failure; report CPU-only
     }
 
-    return [
-      {
-        name: 'System Software / Integrated Adapter',
-        vramBytes: 2147483648, // 2 GB shared default fallback
-        freeVramBytes: 1073741824, // 1 GB free fallback
-      },
-    ];
+    // Truthful CPU-only profile: do not fabricate synthetic GPU VRAM.
+    return [];
   }
 
   public async sampleNpuPresence(): Promise<boolean> {

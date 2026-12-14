@@ -10,6 +10,7 @@ import {
   ModelCacheManager,
   ProviderAdapterFactory,
   LlamaCppAdapter,
+  CpuFallbackAdapter,
   INativeEngineBackend,
   ExecutionLeaseBoundary,
 } from '@nexusos/desktop-agent';
@@ -109,6 +110,23 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
 
     const sampler = new MockHardwareSampler([]);
     const detector = new HardwareDetector(sampler as any);
+    const adapterFactory = new ProviderAdapterFactory();
+    adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter({
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU benchmark token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      }),
+    );
 
     const result = await runBenchmark({
       modelId: 'schema-val-model',
@@ -118,6 +136,7 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
       warmup: 1,
       iterations: 2,
       hardwareDetector: detector,
+      adapterFactory,
       leaseBoundary,
     });
 
@@ -154,6 +173,20 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
     const adapterFactory = new ProviderAdapterFactory();
     const llama = adapterFactory.getAdapter('llamacpp') as LlamaCppAdapter;
     llama.setNativeBackend(null); // Explicitly ensure no native engine
+    const mockCpuBackend: INativeEngineBackend = {
+      async *execute(request) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: 'CPU benchmark token',
+          tokenCount: 3,
+          isFinal: true,
+          finishReason: 'stop',
+          redacted: false,
+        };
+      },
+    };
+    adapterFactory.registerCustomAdapter('cpu_fallback', new CpuFallbackAdapter(mockCpuBackend));
 
     const result = await runBenchmark({
       modelId: 'cpu-truth-model',
@@ -445,6 +478,23 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
 
     const sampler = new MockHardwareSampler([]);
     const detector = new HardwareDetector(sampler as any);
+    const adapterFactory = new ProviderAdapterFactory();
+    adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter({
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU benchmark token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      }),
+    );
 
     const result = await runBenchmark({
       modelId: 'mode-id-model',
@@ -454,6 +504,7 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
       warmup: 0,
       iterations: 1,
       hardwareDetector: detector,
+      adapterFactory,
       leaseBoundary,
     });
 
@@ -480,6 +531,24 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
     await cacheManager.initialize();
     await createSyntheticModel(cacheManager, 'secret-audit-model', 'Q4_K_M');
 
+    const adapterFactory = new ProviderAdapterFactory();
+    adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter({
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU benchmark token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      }),
+    );
+
     const result = await runBenchmark({
       modelId: 'secret-audit-model',
       quantization: 'Q4_K_M',
@@ -487,6 +556,7 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
       modelCacheManager: cacheManager,
       warmup: 0,
       iterations: 1,
+      adapterFactory,
       leaseBoundary,
     });
 
@@ -593,6 +663,22 @@ describe('Task 065 — Local AI Benchmarking Vertical Slice', () => {
     const adapterFactory = new ProviderAdapterFactory();
     const llama = adapterFactory.getAdapter('llamacpp') as LlamaCppAdapter;
     llama.setNativeBackend(null); // No native backend attached
+    adapterFactory.registerCustomAdapter(
+      'cpu_fallback',
+      new CpuFallbackAdapter({
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU benchmark token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      }),
+    );
 
     const result = await runBenchmark({
       modelId: 'plan-not-gpu-model',

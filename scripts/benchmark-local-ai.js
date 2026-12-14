@@ -265,7 +265,7 @@ export async function runBenchmark(options = {}) {
   const makeInferenceRequest = (reqId) => ({
     requestId: reqId,
     modelId: model.modelId,
-    provider: model.provider,
+    provider: gpuAccelerated ? model.provider : 'cpu_fallback',
     prompt,
     maxTokens,
     tenantId,

@@ -57,12 +57,33 @@ export class VramOffloader {
       !hardware ||
       typeof hardware.totalRamBytes !== 'number' ||
       hardware.totalRamBytes <= 0 ||
-      !Number.isFinite(hardware.totalRamBytes)
+      !Number.isFinite(hardware.totalRamBytes) ||
+      typeof hardware.freeRamBytes !== 'number' ||
+      hardware.freeRamBytes < 0 ||
+      !Number.isFinite(hardware.freeRamBytes)
     ) {
       throw new VramOffloaderError(
-        'Invalid hardware profile: totalRamBytes must be a positive finite number.',
+        'Invalid hardware profile: totalRamBytes must be positive finite and freeRamBytes must be non-negative finite.',
         'INVALID_HARDWARE',
       );
+    }
+
+    if (Array.isArray(hardware.gpuAdapters)) {
+      for (const gpu of hardware.gpuAdapters) {
+        if (
+          typeof gpu.vramBytes !== 'number' ||
+          gpu.vramBytes < 0 ||
+          !Number.isFinite(gpu.vramBytes) ||
+          typeof gpu.freeVramBytes !== 'number' ||
+          gpu.freeVramBytes < 0 ||
+          !Number.isFinite(gpu.freeVramBytes)
+        ) {
+          throw new VramOffloaderError(
+            'Invalid hardware profile: GPU vramBytes and freeVramBytes must be non-negative finite numbers.',
+            'INVALID_HARDWARE',
+          );
+        }
+      }
     }
 
     if (
@@ -107,11 +128,17 @@ export class VramOffloader {
     const primaryGpu =
       hardware.gpuAdapters && hardware.gpuAdapters.length > 0 ? hardware.gpuAdapters[0] : null;
     const totalGpuVram = primaryGpu ? Math.max(0, primaryGpu.vramBytes) : 0;
+    const freeGpuVram = primaryGpu
+      ? Math.max(0, Math.min(totalGpuVram, primaryGpu.freeVramBytes))
+      : 0;
     const maxAllowedVram = Math.floor(totalGpuVram * maxVramPercent);
-    const availableVram = Math.max(0, maxAllowedVram - reservedVram);
+    const effectiveVramCap = Math.min(maxAllowedVram, freeGpuVram);
+    const availableVram = Math.max(0, effectiveVramCap - reservedVram);
 
     const maxAllowedRam = Math.floor(hardware.totalRamBytes * maxRamPercent);
-    const availableRam = Math.max(0, maxAllowedRam - reservedRam);
+    const clampedFreeRam = Math.min(hardware.totalRamBytes, Math.floor(hardware.freeRamBytes));
+    const effectiveRamCap = Math.min(maxAllowedRam, clampedFreeRam);
+    const availableRam = Math.max(0, effectiveRamCap - reservedRam);
 
     const planId = crypto.randomUUID();
     const createdAt = Date.now();

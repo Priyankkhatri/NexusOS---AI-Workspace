@@ -15,7 +15,9 @@ import {
 } from './types.js';
 import {
   computeModelEvidenceChecksum,
+  computeNativeEvidenceChecksum,
   LocalAiOperation,
+  NativeInferenceEvidenceSchema,
   resolveLocalAiOperation,
 } from '@nexusos/contracts';
 
@@ -175,11 +177,13 @@ export class LocalAiRuntime {
             leaseHeader: (rawRequest as any).leaseHeader,
           };
 
+          const startedAt = Date.now();
           const signal = (rawRequest as any).signal as AbortSignal | undefined;
           const directResult = await this.modelRuntimeManager.executeInferenceDirect(
             inferenceReq,
             signal,
           );
+          const durationMs = Math.max(0, Date.now() - startedAt);
 
           const outputText = directResult.content;
           const effectiveProvider = directResult.effectiveProvider;
@@ -196,12 +200,75 @@ export class LocalAiRuntime {
             cpuFallback,
           });
 
+          const cachedModel = this.modelRuntimeManager.modelCacheManager.getModel(
+            inferenceReq.modelId,
+          );
+          const promptDigest = crypto
+            .createHash('sha256')
+            .update(rawRequest.prompt, 'utf8')
+            .digest('hex');
+          const outputDigest = crypto.createHash('sha256').update(outputText, 'utf8').digest('hex');
+
+          const nativeEngine =
+            effectiveProvider === 'onnx'
+              ? 'onnx'
+              : effectiveProvider === 'cpu_fallback'
+                ? 'cpu_fallback'
+                : 'llamacpp';
+          const nativeFormat = cachedModel?.format === 'onnx' ? 'onnx' : 'gguf';
+          const nativeBackend =
+            directResult.executionPlan?.placement.backend ?? (cpuFallback ? 'cpu' : 'cpu');
+          const nativeQuantization = directResult.executionPlan?.placement.quantization ?? 'Q4_K_M';
+          const nativeStatus = directResult.executionPlan?.status ?? 'SUPPORTED';
+          const executionPlanId = directResult.executionPlan?.planId ?? crypto.randomUUID();
+
+          const now = Date.now();
+          const nativeEvidenceChecksum = computeNativeEvidenceChecksum({
+            taskId: taskId || inferenceReq.requestId,
+            leaseId: leaseId || inferenceReq.requestId,
+            tenantId: tenantId || '00000000-0000-0000-0000-000000000000',
+            modelId: inferenceReq.modelId,
+            modelFormat: nativeFormat,
+            engine: nativeEngine,
+            backend: nativeBackend,
+            quantization: nativeQuantization,
+            promptDigest,
+            outputDigest,
+            tokensGenerated: directResult.completionTokens,
+            executionPlanId,
+            isCpuFallback: cpuFallback,
+            timestamp: now,
+          });
+
+          const nativeEvidence = NativeInferenceEvidenceSchema.parse({
+            version: '1.0.0',
+            requestId: inferenceReq.requestId,
+            taskId: taskId || inferenceReq.requestId,
+            leaseId: leaseId || inferenceReq.requestId,
+            tenantId: tenantId || '00000000-0000-0000-0000-000000000000',
+            modelId: inferenceReq.modelId,
+            modelFormat: nativeFormat,
+            engine: nativeEngine,
+            backend: nativeBackend,
+            quantization: nativeQuantization,
+            promptDigest,
+            outputDigest,
+            tokensGenerated: directResult.completionTokens,
+            executionPlanId,
+            isCpuFallback: cpuFallback,
+            status: nativeStatus,
+            evidenceChecksum: nativeEvidenceChecksum,
+            durationMs,
+            timestamp: now,
+          });
+
           return {
             success: true,
             output: outputText,
             evidence: {
               checksum,
               evidenceChecksum: checksum,
+              nativeEvidence,
               modelId: inferenceReq.modelId,
               provider: effectiveProvider,
               gpuAccelerated: directResult.hardwareProfileUsed.gpuAccelerated,

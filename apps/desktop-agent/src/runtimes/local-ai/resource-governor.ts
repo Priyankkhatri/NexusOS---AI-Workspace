@@ -42,11 +42,24 @@ export class ResourceGovernor {
     hardware: HardwareProfile,
     model?: ModelArtifact,
   ): Promise<ResourceReservation> {
-    // 1. Check max concurrent inference limit
+    // 1. Check max concurrent inference limit & hardware profile sanity
     if (this.activeConcurrentCount >= this.maxConcurrent) {
       throw new ResourceGovernorError(
         `Inference request '${request.requestId}' rejected: maximum concurrent inference limit of ${this.maxConcurrent} reached.`,
         'RESOURCE_EXHAUSTED',
+      );
+    }
+
+    if (
+      !hardware ||
+      !Number.isFinite(hardware.totalRamBytes) ||
+      hardware.totalRamBytes <= 0 ||
+      !Number.isFinite(hardware.freeRamBytes) ||
+      hardware.freeRamBytes < 0
+    ) {
+      throw new ResourceGovernorError(
+        `Inference request '${request.requestId}' rejected: invalid hardware RAM measurements.`,
+        'MODEL_ADMISSION_DENIED',
       );
     }
 
@@ -69,11 +82,17 @@ export class ResourceGovernor {
           : 1073741824
         : 0);
 
-    // 3. Validate against physical system limits
+    // 3. Validate against physical system limits AND actual available free memory
     const maxAllowedRam = Math.floor(hardware.totalRamBytes * this.maxRamPercent);
-    if (this.reservedRamBytes + requiredRam > maxAllowedRam) {
+    const clampedFreeRam = Math.min(hardware.totalRamBytes, Math.floor(hardware.freeRamBytes));
+    const effectiveRamCap = Math.min(maxAllowedRam, clampedFreeRam);
+    if (this.reservedRamBytes + requiredRam > effectiveRamCap) {
+      const reasonDetail =
+        this.reservedRamBytes + requiredRam > maxAllowedRam
+          ? `exceeds safety ceiling of ${maxAllowedRam} bytes (70% system RAM)`
+          : `exceeds available free RAM headroom of ${clampedFreeRam} bytes`;
       throw new ResourceGovernorError(
-        `Inference request '${request.requestId}' rejected: RAM requirement (${requiredRam} bytes) exceeds safety ceiling of ${maxAllowedRam} bytes (70% system RAM). Currently reserved: ${this.reservedRamBytes} bytes.`,
+        `Inference request '${request.requestId}' rejected: RAM requirement (${requiredRam} bytes) ${reasonDetail}. Currently reserved: ${this.reservedRamBytes} bytes.`,
         'MODEL_ADMISSION_DENIED',
       );
     }
@@ -84,26 +103,45 @@ export class ResourceGovernor {
 
     if (hardware.gpuAdapters.length > 0) {
       const primaryGpu = hardware.gpuAdapters[0];
+      if (
+        !Number.isFinite(primaryGpu.vramBytes) ||
+        primaryGpu.vramBytes < 0 ||
+        !Number.isFinite(primaryGpu.freeVramBytes) ||
+        primaryGpu.freeVramBytes < 0
+      ) {
+        throw new ResourceGovernorError(
+          `Inference request '${request.requestId}' rejected: invalid GPU VRAM measurements.`,
+          'MODEL_ADMISSION_DENIED',
+        );
+      }
       const maxAllowedVram = Math.floor(primaryGpu.vramBytes * this.maxVramPercent);
-      if (this.reservedVramBytes + requiredVram > maxAllowedVram) {
+      const clampedFreeVram = Math.min(primaryGpu.vramBytes, Math.floor(primaryGpu.freeVramBytes));
+      const effectiveVramCap = Math.min(maxAllowedVram, clampedFreeVram);
+      if (this.reservedVramBytes + requiredVram > effectiveVramCap) {
         const allowFallback =
-          request.allowCpuFallback === true ||
-          (request.hardwareBudget?.allowCpuFallback === true && request.allowCpuFallback !== false);
+          request.allowCpuFallback !== false &&
+          (request.allowCpuFallback === true ||
+            request.hardwareBudget?.allowCpuFallback === true ||
+            request.provider === 'cpu_fallback');
 
         if (allowFallback) {
           isCpuFallback = true;
           allocatedVram = 0;
-          fallbackReason = `VRAM requirement (${requiredVram} bytes) exceeds safety ceiling of ${maxAllowedVram} bytes (80% GPU VRAM); falling back to CPU quantized execution.`;
+          fallbackReason = `VRAM requirement (${requiredVram} bytes) exceeds safety ceiling (${effectiveVramCap} bytes; 80% GPU VRAM=${maxAllowedVram}, free=${primaryGpu.freeVramBytes}); falling back to CPU quantized execution.`;
           // Validate that RAM safety ceiling is still respected for CPU fallback
-          if (this.reservedRamBytes + requiredRam > maxAllowedRam) {
+          if (this.reservedRamBytes + requiredRam > effectiveRamCap) {
             throw new ResourceGovernorError(
-              `Inference request '${request.requestId}' rejected: CPU fallback RAM requirement (${requiredRam} bytes) exceeds safety ceiling of ${maxAllowedRam} bytes (70% system RAM). Currently reserved: ${this.reservedRamBytes} bytes.`,
+              `Inference request '${request.requestId}' rejected: CPU fallback RAM requirement (${requiredRam} bytes) exceeds available RAM headroom (${effectiveRamCap} bytes). Currently reserved: ${this.reservedRamBytes} bytes.`,
               'MODEL_ADMISSION_DENIED',
             );
           }
         } else {
+          const vramDetail =
+            this.reservedVramBytes + requiredVram > maxAllowedVram
+              ? `exceeds safety ceiling of ${maxAllowedVram} bytes (80% GPU VRAM)`
+              : `exceeds available free VRAM headroom of ${clampedFreeVram} bytes`;
           throw new ResourceGovernorError(
-            `Inference request '${request.requestId}' rejected: VRAM requirement (${requiredVram} bytes) exceeds safety ceiling of ${maxAllowedVram} bytes (80% GPU VRAM). Currently reserved: ${this.reservedVramBytes} bytes.`,
+            `Inference request '${request.requestId}' rejected: VRAM requirement (${requiredVram} bytes) ${vramDetail}. Currently reserved: ${this.reservedVramBytes} bytes.`,
             'MODEL_ADMISSION_DENIED',
           );
         }
@@ -114,8 +152,10 @@ export class ResourceGovernor {
     let executionPlan: InferenceExecutionPlan | undefined = request.executionPlan;
     if (!executionPlan && model) {
       const allowFallback =
-        request.allowCpuFallback === true ||
-        (request.hardwareBudget?.allowCpuFallback === true && request.allowCpuFallback !== false);
+        request.allowCpuFallback !== false &&
+        (request.allowCpuFallback === true ||
+          request.hardwareBudget?.allowCpuFallback === true ||
+          request.provider === 'cpu_fallback');
       try {
         executionPlan = VramOffloader.planLayerOffload(
           hardware,
@@ -124,6 +164,7 @@ export class ResourceGovernor {
             fileSizeBytes: model.fileSizeBytes,
             format: model.format,
             quantization: model.quantization,
+            totalLayers: (model as ModelArtifact & { totalLayers?: number }).totalLayers,
             contextWindowTokens: model.contextWindowTokens,
           },
           {
@@ -139,6 +180,14 @@ export class ResourceGovernor {
           throw offloadErr;
         }
       }
+    }
+
+    if (executionPlan?.status === 'FAILED') {
+      throw new ResourceGovernorError(
+        executionPlan.fallbackReason ??
+          `Inference request '${request.requestId}' rejected: execution plan status is FAILED.`,
+        'MODEL_ADMISSION_DENIED',
+      );
     }
 
     if (executionPlan?.isCpuFallback) {
@@ -192,12 +241,15 @@ export class ResourceGovernor {
         fileSizeBytes,
         format: model?.format ?? (request.provider === 'onnx' ? 'onnx' : 'gguf'),
         quantization: model?.quantization ?? 'Q4_K_M',
+        totalLayers: (model as (ModelArtifact & { totalLayers?: number }) | undefined)?.totalLayers,
         contextWindowTokens: model?.contextWindowTokens ?? 2048,
       },
       {
         allowCpuFallback:
-          request.allowCpuFallback === true ||
-          (request.hardwareBudget?.allowCpuFallback === true && request.allowCpuFallback !== false),
+          request.allowCpuFallback !== false &&
+          (request.allowCpuFallback === true ||
+            request.hardwareBudget?.allowCpuFallback === true ||
+            request.provider === 'cpu_fallback'),
         activeReservedRamBytes: this.reservedRamBytes,
         activeReservedVramBytes: this.reservedVramBytes,
         maxVramPercent: this.maxVramPercent,

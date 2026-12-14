@@ -11,8 +11,12 @@ import {
   ProviderHealth,
   ProviderType,
 } from './types.js';
+import { NodeLlamaCppBackend } from './native-llama-engine.js';
 
 export interface INativeEngineBackend {
+  loadModel?(model: ModelArtifact, plan?: InferenceExecutionPlan | null): Promise<unknown>;
+  unloadModel?(modelId: string): Promise<void>;
+  shutdown?(): Promise<void>;
   execute(
     request: InferenceRequest,
     model: ModelArtifact | null,
@@ -37,7 +41,8 @@ export class ProviderAdapterError extends Error {
 }
 
 /**
- * Validates that provider endpoints are constrained to loopback (127.0.0.1 / localhost).
+ * Validates that provider endpoints are constrained to loopback (127.0.0.1 / localhost / ::1)
+ * with http(s) scheme and no embedded credentials.
  * Prevents SSRF / arbitrary remote URL injection attacks.
  */
 export function validateLoopbackEndpoint(endpointUrl: string): string {
@@ -47,6 +52,22 @@ export function validateLoopbackEndpoint(endpointUrl: string): string {
   } catch {
     throw new ProviderAdapterError(
       `Invalid provider endpoint URL format: '${endpointUrl}'`,
+      'cpu_fallback',
+      'ENDPOINT_DISALLOWED',
+    );
+  }
+
+  if (urlObj.protocol !== 'http:' && urlObj.protocol !== 'https:') {
+    throw new ProviderAdapterError(
+      `SSRF Security Violation: provider endpoint '${endpointUrl}' must use http or https.`,
+      'cpu_fallback',
+      'ENDPOINT_DISALLOWED',
+    );
+  }
+
+  if (urlObj.username || urlObj.password) {
+    throw new ProviderAdapterError(
+      `SSRF Security Violation: provider endpoint '${endpointUrl}' must not contain embedded credentials.`,
       'cpu_fallback',
       'ENDPOINT_DISALLOWED',
     );
@@ -70,8 +91,18 @@ export function validateLoopbackEndpoint(endpointUrl: string): string {
   return urlObj.toString();
 }
 
+function validateSha256Hex(sha256: string | undefined, provider: ProviderType): void {
+  if (!sha256 || sha256.length !== 64 || !/^[a-f0-9]{64}$/i.test(sha256)) {
+    throw new ProviderAdapterError(
+      `${provider}: model integrity verification failed (invalid or corrupted SHA-256 digest).`,
+      provider,
+      'GENERATION_FAILED',
+    );
+  }
+}
+
 // ============================================================
-// Ollama Provider Adapter
+// Ollama Provider Adapter (Real Loopback HTTP API)
 // ============================================================
 
 export class OllamaAdapter implements ILocalModelProvider {
@@ -104,11 +135,124 @@ export class OllamaAdapter implements ILocalModelProvider {
     request: InferenceRequest,
     signal?: AbortSignal,
   ): AsyncIterable<InferenceStreamChunk> {
-    let chunkIndex = 0;
-    const responseText = `[Ollama Model '${request.modelId}' Response]: Simulated streamed reasoning for task context '${request.prompt.substring(0, 40)}...'`;
-    const tokens = responseText.split(' ');
+    if (signal?.aborted) {
+      yield {
+        requestId: request.requestId,
+        chunkIndex: 0,
+        text: '',
+        tokenCount: 0,
+        isFinal: true,
+        finishReason: 'cancel',
+        redacted: false,
+      };
+      return;
+    }
 
-    for (const token of tokens) {
+    let response: Response;
+    try {
+      response = await fetch(`${this.endpoint}api/generate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: request.modelId,
+          prompt: request.prompt,
+          stream: true,
+          options: {
+            ...(request.maxTokens !== undefined ? { num_predict: request.maxTokens } : {}),
+            ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+          },
+        }),
+        signal,
+      });
+    } catch (err: unknown) {
+      if (signal?.aborted) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'cancel',
+          redacted: false,
+        };
+        return;
+      }
+      throw new ProviderAdapterError(
+        `Ollama provider offline at '${this.endpoint}': ${err instanceof Error ? err.message : String(err)}`,
+        this.providerType,
+        'PROVIDER_OFFLINE',
+      );
+    }
+
+    if (!response.ok || !response.body) {
+      throw new ProviderAdapterError(
+        `Ollama provider returned HTTP ${response.status} from '${this.endpoint}'.`,
+        this.providerType,
+        response.status >= 500 ? 'PROVIDER_OFFLINE' : 'GENERATION_FAILED',
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let chunkIndex = 0;
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          yield {
+            requestId: request.requestId,
+            chunkIndex: chunkIndex++,
+            text: '',
+            tokenCount: 0,
+            isFinal: true,
+            finishReason: 'cancel',
+            redacted: false,
+          };
+          return;
+        }
+
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const parsed = JSON.parse(trimmed) as {
+            response?: string;
+            done?: boolean;
+            done_reason?: string;
+          };
+          if (parsed.response) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: chunkIndex++,
+              text: parsed.response,
+              tokenCount: Math.max(1, Math.ceil(parsed.response.length / 4)),
+              isFinal: false,
+              redacted: false,
+            };
+          }
+          if (parsed.done) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: chunkIndex++,
+              text: '',
+              tokenCount: 0,
+              isFinal: true,
+              finishReason: parsed.done_reason === 'length' ? 'length' : 'stop',
+              redacted: false,
+            };
+            return;
+          }
+        }
+      }
+    } catch (err: unknown) {
       if (signal?.aborted) {
         yield {
           requestId: request.requestId,
@@ -121,20 +265,16 @@ export class OllamaAdapter implements ILocalModelProvider {
         };
         return;
       }
-
-      yield {
-        requestId: request.requestId,
-        chunkIndex: chunkIndex++,
-        text: token + ' ',
-        tokenCount: 1,
-        isFinal: false,
-        redacted: false,
-      };
+      throw new ProviderAdapterError(
+        `Ollama stream failed: ${err instanceof Error ? err.message : String(err)}`,
+        this.providerType,
+        'GENERATION_FAILED',
+      );
     }
 
     yield {
       requestId: request.requestId,
-      chunkIndex: chunkIndex,
+      chunkIndex,
       text: '',
       tokenCount: 0,
       isFinal: true,
@@ -155,20 +295,21 @@ export class OllamaAdapter implements ILocalModelProvider {
 }
 
 // ============================================================
-// llama.cpp / GGUF Provider Adapter
+// llama.cpp / GGUF Native Provider Adapter
 // ============================================================
 
 export class LlamaCppAdapter implements ILocalModelProvider {
   public readonly providerType: ProviderType = 'llamacpp';
   private readonly endpoint: string;
   private readonly activeModels = new Set<string>();
-  private nativeBackend: INativeEngineBackend | null = null;
+  private nativeBackend: INativeEngineBackend | null;
   private activeBackend: ExecutionBackend = 'cpu';
   private loadedModel: ModelArtifact | null = null;
   private activePlan: InferenceExecutionPlan | null = null;
 
-  constructor(endpoint = 'http://127.0.0.1:8080') {
+  constructor(endpoint = 'http://127.0.0.1:8080', customBackend?: INativeEngineBackend | null) {
     this.endpoint = validateLoopbackEndpoint(endpoint);
+    this.nativeBackend = customBackend === undefined ? new NodeLlamaCppBackend() : customBackend;
   }
 
   public get descriptor(): NativeEngineDescriptor {
@@ -179,7 +320,7 @@ export class LlamaCppAdapter implements ILocalModelProvider {
       status: this.nativeBackend ? 'SUPPORTED' : 'UNAVAILABLE',
       supportsLayerOffloading: true,
       details: this.nativeBackend
-        ? 'Native llama.cpp engine attached'
+        ? 'Native node-llama-cpp GGUF engine attached'
         : 'No native engine attached',
     };
   }
@@ -197,32 +338,39 @@ export class LlamaCppAdapter implements ILocalModelProvider {
   }
 
   public async isAvailable(): Promise<boolean> {
-    return true; // Local process runner
+    return this.nativeBackend !== null;
   }
 
   public async loadModel(model: ModelArtifact, plan?: InferenceExecutionPlan): Promise<void> {
-    if (model.format !== 'gguf' && model.format !== 'bin') {
+    if (model.format !== 'gguf') {
       throw new ProviderAdapterError(
-        `LlamaCppAdapter format mismatch: expected GGUF format, received '${model.format}'.`,
+        `LlamaCppAdapter format mismatch: expected 'gguf' format, received '${model.format}'.`,
         this.providerType,
         'GENERATION_FAILED',
       );
     }
 
-    if (!model.sha256 || model.sha256.length !== 64 || !/^[a-f0-9]{64}$/i.test(model.sha256)) {
-      throw new ProviderAdapterError(
-        `LlamaCppAdapter: model integrity verification failed (invalid or corrupted SHA-256 digest: '${model.sha256}').`,
-        this.providerType,
-        'GENERATION_FAILED',
-      );
-    }
+    validateSha256Hex(model.sha256, this.providerType);
 
-    if (plan && (plan as any).allowCpuFallback === false && !this.nativeBackend) {
+    if (!this.nativeBackend) {
       throw new ProviderAdapterError(
-        'LlamaCppAdapter: native engine is unavailable and allowCpuFallback is false.',
+        'LlamaCppAdapter: native engine is unavailable.',
         this.providerType,
         'NATIVE_ENGINE_UNAVAILABLE',
       );
+    }
+
+    if (this.nativeBackend.loadModel) {
+      const loaded = (await this.nativeBackend.loadModel(model, plan)) as
+        | { backend?: ExecutionBackend }
+        | undefined;
+      if (loaded?.backend) {
+        this.activeBackend = loaded.backend;
+      } else if (plan?.placement.backend) {
+        this.activeBackend = plan.placement.backend;
+      }
+    } else if (plan?.placement.backend) {
+      this.activeBackend = plan.placement.backend;
     }
 
     this.loadedModel = model;
@@ -231,6 +379,9 @@ export class LlamaCppAdapter implements ILocalModelProvider {
   }
 
   public async unloadModel(modelId: string): Promise<void> {
+    if (this.nativeBackend?.unloadModel) {
+      await this.nativeBackend.unloadModel(modelId);
+    }
     this.activeModels.delete(modelId);
     if (this.loadedModel?.modelId === modelId) {
       this.loadedModel = null;
@@ -238,74 +389,38 @@ export class LlamaCppAdapter implements ILocalModelProvider {
     }
   }
 
+  public async shutdown(): Promise<void> {
+    if (this.nativeBackend?.shutdown) {
+      await this.nativeBackend.shutdown();
+    }
+    this.activeModels.clear();
+    this.loadedModel = null;
+    this.activePlan = null;
+  }
+
   public async *generateStream(
     request: InferenceRequest,
     signal?: AbortSignal,
   ): AsyncIterable<InferenceStreamChunk> {
-    if (this.nativeBackend) {
-      yield* this.nativeBackend.execute(
-        request,
-        this.loadedModel,
-        request.executionPlan ?? this.activePlan,
-        signal,
-      );
-      return;
-    }
-
-    // Native backend unavailable -> Evaluate CPU fallback
-    const allowCpuFallback =
-      request.allowCpuFallback !== false && request.hardwareBudget?.allowCpuFallback !== false;
-
-    if (!allowCpuFallback) {
+    if (!this.nativeBackend) {
       throw new ProviderAdapterError(
-        `Native llama.cpp execution engine is unavailable and CPU fallback is disallowed for request '${request.requestId}'.`,
+        `Native llama.cpp execution engine is unavailable for request '${request.requestId}'.`,
         this.providerType,
-        'GENERATION_FAILED',
+        'NATIVE_ENGINE_UNAVAILABLE',
       );
     }
 
-    let chunkIndex = 0;
-    const responseText = `[llama.cpp GGUF Model '${request.modelId}']: Validated local inference response.`;
-    const tokens = responseText.split(' ');
-
-    for (const token of tokens) {
-      if (signal?.aborted) {
-        yield {
-          requestId: request.requestId,
-          chunkIndex: chunkIndex++,
-          text: '',
-          tokenCount: 0,
-          isFinal: true,
-          finishReason: 'cancel',
-          redacted: false,
-        };
-        return;
-      }
-
-      yield {
-        requestId: request.requestId,
-        chunkIndex: chunkIndex++,
-        text: token + ' ',
-        tokenCount: 1,
-        isFinal: false,
-        redacted: false,
-      };
-    }
-
-    yield {
-      requestId: request.requestId,
-      chunkIndex: chunkIndex,
-      text: '',
-      tokenCount: 0,
-      isFinal: true,
-      finishReason: 'stop',
-      redacted: false,
-    };
+    yield* this.nativeBackend.execute(
+      request,
+      this.loadedModel,
+      request.executionPlan ?? this.activePlan,
+      signal,
+    );
   }
 
   public async getHealth(): Promise<ProviderHealth> {
     return {
-      ready: true,
+      ready: this.nativeBackend !== null,
       providerType: this.providerType,
       activeModels: Array.from(this.activeModels),
       endpoint: this.endpoint,
@@ -314,7 +429,7 @@ export class LlamaCppAdapter implements ILocalModelProvider {
 }
 
 // ============================================================
-// LM Studio Provider Adapter
+// LM Studio Provider Adapter (Real Loopback OpenAI-compatible HTTP API)
 // ============================================================
 
 export class LmStudioAdapter implements ILocalModelProvider {
@@ -327,7 +442,12 @@ export class LmStudioAdapter implements ILocalModelProvider {
   }
 
   public async isAvailable(): Promise<boolean> {
-    return true;
+    try {
+      const res = await fetch(`${this.endpoint}v1/models`, { method: 'GET' });
+      return res.ok;
+    } catch {
+      return false;
+    }
   }
 
   public async loadModel(model: ModelArtifact): Promise<void> {
@@ -342,11 +462,135 @@ export class LmStudioAdapter implements ILocalModelProvider {
     request: InferenceRequest,
     signal?: AbortSignal,
   ): AsyncIterable<InferenceStreamChunk> {
-    let chunkIndex = 0;
-    const responseText = `[LM Studio '${request.modelId}']: Streamed completion chunk.`;
-    const tokens = responseText.split(' ');
+    if (signal?.aborted) {
+      yield {
+        requestId: request.requestId,
+        chunkIndex: 0,
+        text: '',
+        tokenCount: 0,
+        isFinal: true,
+        finishReason: 'cancel',
+        redacted: false,
+      };
+      return;
+    }
 
-    for (const token of tokens) {
+    let response: Response;
+    try {
+      response = await fetch(`${this.endpoint}v1/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          model: request.modelId,
+          messages: [{ role: 'user', content: request.prompt }],
+          stream: true,
+          ...(request.maxTokens !== undefined ? { max_tokens: request.maxTokens } : {}),
+          ...(request.temperature !== undefined ? { temperature: request.temperature } : {}),
+        }),
+        signal,
+      });
+    } catch (err: unknown) {
+      if (signal?.aborted) {
+        yield {
+          requestId: request.requestId,
+          chunkIndex: 0,
+          text: '',
+          tokenCount: 0,
+          isFinal: true,
+          finishReason: 'cancel',
+          redacted: false,
+        };
+        return;
+      }
+      throw new ProviderAdapterError(
+        `LM Studio provider offline at '${this.endpoint}': ${err instanceof Error ? err.message : String(err)}`,
+        this.providerType,
+        'PROVIDER_OFFLINE',
+      );
+    }
+
+    if (!response.ok || !response.body) {
+      throw new ProviderAdapterError(
+        `LM Studio provider returned HTTP ${response.status} from '${this.endpoint}'.`,
+        this.providerType,
+        response.status >= 500 ? 'PROVIDER_OFFLINE' : 'GENERATION_FAILED',
+      );
+    }
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let chunkIndex = 0;
+
+    try {
+      while (true) {
+        if (signal?.aborted) {
+          await reader.cancel().catch(() => {});
+          yield {
+            requestId: request.requestId,
+            chunkIndex: chunkIndex++,
+            text: '',
+            tokenCount: 0,
+            isFinal: true,
+            finishReason: 'cancel',
+            redacted: false,
+          };
+          return;
+        }
+
+        const { done, value } = await reader.read();
+        if (done) break;
+
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split('\n');
+        buffer = lines.pop() ?? '';
+
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith('data:')) continue;
+          const data = trimmed.slice(5).trim();
+          if (data === '[DONE]') {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: chunkIndex++,
+              text: '',
+              tokenCount: 0,
+              isFinal: true,
+              finishReason: 'stop',
+              redacted: false,
+            };
+            return;
+          }
+          const parsed = JSON.parse(data) as {
+            choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
+          };
+          const choice = parsed.choices?.[0];
+          const deltaText = choice?.delta?.content;
+          if (deltaText) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: chunkIndex++,
+              text: deltaText,
+              tokenCount: Math.max(1, Math.ceil(deltaText.length / 4)),
+              isFinal: false,
+              redacted: false,
+            };
+          }
+          if (choice?.finish_reason) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: chunkIndex++,
+              text: '',
+              tokenCount: 0,
+              isFinal: true,
+              finishReason: choice.finish_reason === 'length' ? 'length' : 'stop',
+              redacted: false,
+            };
+            return;
+          }
+        }
+      }
+    } catch (err: unknown) {
       if (signal?.aborted) {
         yield {
           requestId: request.requestId,
@@ -359,20 +603,16 @@ export class LmStudioAdapter implements ILocalModelProvider {
         };
         return;
       }
-
-      yield {
-        requestId: request.requestId,
-        chunkIndex: chunkIndex++,
-        text: token + ' ',
-        tokenCount: 1,
-        isFinal: false,
-        redacted: false,
-      };
+      throw new ProviderAdapterError(
+        `LM Studio stream failed: ${err instanceof Error ? err.message : String(err)}`,
+        this.providerType,
+        'GENERATION_FAILED',
+      );
     }
 
     yield {
       requestId: request.requestId,
-      chunkIndex: chunkIndex,
+      chunkIndex,
       text: '',
       tokenCount: 0,
       isFinal: true,
@@ -382,8 +622,9 @@ export class LmStudioAdapter implements ILocalModelProvider {
   }
 
   public async getHealth(): Promise<ProviderHealth> {
+    const ready = await this.isAvailable();
     return {
-      ready: true,
+      ready,
       providerType: this.providerType,
       activeModels: Array.from(this.activeModels),
       endpoint: this.endpoint,
@@ -392,7 +633,7 @@ export class LmStudioAdapter implements ILocalModelProvider {
 }
 
 // ============================================================
-// ONNX Runtime Adapter
+// ONNX Runtime Adapter (Fail-closed unless generative ONNX backend attached)
 // ============================================================
 
 export class OnnxAdapter implements ILocalModelProvider {
@@ -411,8 +652,8 @@ export class OnnxAdapter implements ILocalModelProvider {
       status: this.nativeBackend ? 'SUPPORTED' : 'UNAVAILABLE',
       supportsLayerOffloading: false,
       details: this.nativeBackend
-        ? 'Native ONNX runtime engine attached'
-        : 'No native engine attached',
+        ? 'Native ONNX generative runtime engine attached'
+        : 'ONNX autoregressive text generation runtime is not attached; use GGUF via llamacpp or attach an ONNX generative backend.',
     };
   }
 
@@ -429,32 +670,30 @@ export class OnnxAdapter implements ILocalModelProvider {
   }
 
   public async isAvailable(): Promise<boolean> {
-    return true;
+    return this.nativeBackend !== null;
   }
 
   public async loadModel(model: ModelArtifact, plan?: InferenceExecutionPlan): Promise<void> {
     if (model.format !== 'onnx') {
       throw new ProviderAdapterError(
-        `OnnxAdapter format mismatch: expected ONNX format, received '${model.format}'.`,
+        `OnnxAdapter format mismatch: expected 'onnx' format, received '${model.format}'.`,
         this.providerType,
         'GENERATION_FAILED',
       );
     }
 
-    if (!model.sha256 || model.sha256.length !== 64 || !/^[a-f0-9]{64}$/i.test(model.sha256)) {
-      throw new ProviderAdapterError(
-        `OnnxAdapter: model integrity verification failed (invalid or corrupted SHA-256 digest: '${model.sha256}').`,
-        this.providerType,
-        'GENERATION_FAILED',
-      );
-    }
+    validateSha256Hex(model.sha256, this.providerType);
 
-    if (plan && (plan as any).allowCpuFallback === false && !this.nativeBackend) {
+    if (!this.nativeBackend) {
       throw new ProviderAdapterError(
-        'OnnxAdapter: native engine is unavailable and allowCpuFallback is false.',
+        'OnnxAdapter: autoregressive ONNX generative runtime is unavailable.',
         this.providerType,
         'NATIVE_ENGINE_UNAVAILABLE',
       );
+    }
+
+    if (this.nativeBackend.loadModel) {
+      await this.nativeBackend.loadModel(model, plan);
     }
 
     this.loadedModel = model;
@@ -463,6 +702,9 @@ export class OnnxAdapter implements ILocalModelProvider {
   }
 
   public async unloadModel(modelId: string): Promise<void> {
+    if (this.nativeBackend?.unloadModel) {
+      await this.nativeBackend.unloadModel(modelId);
+    }
     this.activeModels.delete(modelId);
     if (this.loadedModel?.modelId === modelId) {
       this.loadedModel = null;
@@ -470,74 +712,38 @@ export class OnnxAdapter implements ILocalModelProvider {
     }
   }
 
+  public async shutdown(): Promise<void> {
+    if (this.nativeBackend?.shutdown) {
+      await this.nativeBackend.shutdown();
+    }
+    this.activeModels.clear();
+    this.loadedModel = null;
+    this.activePlan = null;
+  }
+
   public async *generateStream(
     request: InferenceRequest,
     signal?: AbortSignal,
   ): AsyncIterable<InferenceStreamChunk> {
-    if (this.nativeBackend) {
-      yield* this.nativeBackend.execute(
-        request,
-        this.loadedModel,
-        request.executionPlan ?? this.activePlan,
-        signal,
-      );
-      return;
-    }
-
-    // Native backend unavailable -> Evaluate CPU fallback
-    const allowCpuFallback =
-      request.allowCpuFallback !== false && request.hardwareBudget?.allowCpuFallback !== false;
-
-    if (!allowCpuFallback) {
+    if (!this.nativeBackend) {
       throw new ProviderAdapterError(
-        `Native ONNX Runtime engine is unavailable and CPU fallback is disallowed for request '${request.requestId}'.`,
+        `Native ONNX autoregressive generation engine is unavailable for request '${request.requestId}'.`,
         this.providerType,
-        'GENERATION_FAILED',
+        'NATIVE_ENGINE_UNAVAILABLE',
       );
     }
 
-    let chunkIndex = 0;
-    const responseText = `[ONNX Runtime '${request.modelId}']: Model inference output.`;
-    const tokens = responseText.split(' ');
-
-    for (const token of tokens) {
-      if (signal?.aborted) {
-        yield {
-          requestId: request.requestId,
-          chunkIndex: chunkIndex++,
-          text: '',
-          tokenCount: 0,
-          isFinal: true,
-          finishReason: 'cancel',
-          redacted: false,
-        };
-        return;
-      }
-
-      yield {
-        requestId: request.requestId,
-        chunkIndex: chunkIndex++,
-        text: token + ' ',
-        tokenCount: 1,
-        isFinal: false,
-        redacted: false,
-      };
-    }
-
-    yield {
-      requestId: request.requestId,
-      chunkIndex: chunkIndex,
-      text: '',
-      tokenCount: 0,
-      isFinal: true,
-      finishReason: 'stop',
-      redacted: false,
-    };
+    yield* this.nativeBackend.execute(
+      request,
+      this.loadedModel,
+      request.executionPlan ?? this.activePlan,
+      signal,
+    );
   }
 
   public async getHealth(): Promise<ProviderHealth> {
     return {
-      ready: true,
+      ready: this.nativeBackend !== null,
       providerType: this.providerType,
       activeModels: Array.from(this.activeModels),
     };
@@ -545,22 +751,36 @@ export class OnnxAdapter implements ILocalModelProvider {
 }
 
 // ============================================================
-// CPU Fallback Adapter
+// CPU Fallback Adapter (Real CPU Native GGUF Execution, gpuLayers = 0)
 // ============================================================
 
 export class CpuFallbackAdapter implements ILocalModelProvider {
   public readonly providerType: ProviderType = 'cpu_fallback';
   private readonly activeModels = new Set<string>();
+  private nativeBackend: INativeEngineBackend | null;
+  private loadedModel: ModelArtifact | null = null;
+  private activePlan: InferenceExecutionPlan | null = null;
+
+  constructor(customBackend?: INativeEngineBackend | null) {
+    this.nativeBackend =
+      customBackend === undefined ? new NodeLlamaCppBackend({ forceCpu: true }) : customBackend;
+  }
 
   public get descriptor(): NativeEngineDescriptor {
     return {
       engine: 'cpu_fallback',
       modelFormat: 'gguf',
       backend: 'cpu',
-      status: 'FALLBACK',
+      status: this.nativeBackend ? 'FALLBACK' : 'UNAVAILABLE',
       supportsLayerOffloading: false,
-      details: 'Deterministic CPU quantized fallback execution boundary',
+      details: this.nativeBackend
+        ? 'Real CPU native GGUF execution boundary (gpuLayers=0)'
+        : 'CPU native GGUF execution engine unavailable',
     };
+  }
+
+  public setNativeBackend(backend: INativeEngineBackend | null): void {
+    this.nativeBackend = backend;
   }
 
   public async getNativeCapability(): Promise<NativeEngineDescriptor> {
@@ -568,63 +788,80 @@ export class CpuFallbackAdapter implements ILocalModelProvider {
   }
 
   public async isAvailable(): Promise<boolean> {
-    return true;
+    return this.nativeBackend !== null;
   }
 
-  public async loadModel(model: ModelArtifact, _plan?: InferenceExecutionPlan): Promise<void> {
+  public async loadModel(model: ModelArtifact, plan?: InferenceExecutionPlan): Promise<void> {
+    if (model.format !== 'gguf') {
+      throw new ProviderAdapterError(
+        `CpuFallbackAdapter format mismatch: expected 'gguf' format, received '${model.format}'.`,
+        this.providerType,
+        'GENERATION_FAILED',
+      );
+    }
+
+    validateSha256Hex(model.sha256, this.providerType);
+
+    if (!this.nativeBackend) {
+      throw new ProviderAdapterError(
+        'CpuFallbackAdapter: native CPU GGUF engine is unavailable.',
+        this.providerType,
+        'NATIVE_ENGINE_UNAVAILABLE',
+      );
+    }
+
+    if (this.nativeBackend.loadModel) {
+      await this.nativeBackend.loadModel(model, plan);
+    }
+
+    this.loadedModel = model;
+    this.activePlan = plan ?? null;
     this.activeModels.add(model.modelId);
   }
 
   public async unloadModel(modelId: string): Promise<void> {
+    if (this.nativeBackend?.unloadModel) {
+      await this.nativeBackend.unloadModel(modelId);
+    }
     this.activeModels.delete(modelId);
+    if (this.loadedModel?.modelId === modelId) {
+      this.loadedModel = null;
+      this.activePlan = null;
+    }
+  }
+
+  public async shutdown(): Promise<void> {
+    if (this.nativeBackend?.shutdown) {
+      await this.nativeBackend.shutdown();
+    }
+    this.activeModels.clear();
+    this.loadedModel = null;
+    this.activePlan = null;
   }
 
   public async *generateStream(
     request: InferenceRequest,
     signal?: AbortSignal,
   ): AsyncIterable<InferenceStreamChunk> {
-    let chunkIndex = 0;
-    const responseText = `[CPU Fallback '${request.modelId}']: Model response generated under CPU execution mode.`;
-    const tokens = responseText.split(' ');
-
-    for (const token of tokens) {
-      if (signal?.aborted) {
-        yield {
-          requestId: request.requestId,
-          chunkIndex: chunkIndex++,
-          text: '',
-          tokenCount: 0,
-          isFinal: true,
-          finishReason: 'cancel',
-          redacted: false,
-        };
-        return;
-      }
-
-      yield {
-        requestId: request.requestId,
-        chunkIndex: chunkIndex++,
-        text: token + ' ',
-        tokenCount: 1,
-        isFinal: false,
-        redacted: false,
-      };
+    if (!this.nativeBackend) {
+      throw new ProviderAdapterError(
+        `CPU native GGUF execution engine is unavailable for request '${request.requestId}'.`,
+        this.providerType,
+        'NATIVE_ENGINE_UNAVAILABLE',
+      );
     }
 
-    yield {
-      requestId: request.requestId,
-      chunkIndex: chunkIndex,
-      text: '',
-      tokenCount: 0,
-      isFinal: true,
-      finishReason: 'stop',
-      redacted: false,
-    };
+    yield* this.nativeBackend.execute(
+      request,
+      this.loadedModel,
+      request.executionPlan ?? this.activePlan,
+      signal,
+    );
   }
 
   public async getHealth(): Promise<ProviderHealth> {
     return {
-      ready: true,
+      ready: this.nativeBackend !== null,
       providerType: this.providerType,
       activeModels: Array.from(this.activeModels),
     };
@@ -658,7 +895,9 @@ export class ProviderAdapterFactory {
     return adapter;
   }
 
-  public getNativeAdapter(providerType: 'llamacpp' | 'onnx'): LlamaCppAdapter | OnnxAdapter {
+  public getNativeAdapter(
+    providerType: 'llamacpp' | 'onnx' | 'cpu_fallback',
+  ): LlamaCppAdapter | OnnxAdapter | CpuFallbackAdapter {
     const adapter = this.adapters.get(providerType);
     if (!adapter) {
       throw new ProviderAdapterError(
@@ -667,10 +906,19 @@ export class ProviderAdapterFactory {
         'GENERATION_FAILED',
       );
     }
-    return adapter as LlamaCppAdapter | OnnxAdapter;
+    return adapter as LlamaCppAdapter | OnnxAdapter | CpuFallbackAdapter;
   }
 
   public registerCustomAdapter(providerType: ProviderType, adapter: ILocalModelProvider): void {
     this.adapters.set(providerType, adapter);
+  }
+
+  public async shutdown(): Promise<void> {
+    for (const adapter of this.adapters.values()) {
+      const maybeShutdown = adapter as ILocalModelProvider & { shutdown?: () => Promise<void> };
+      if (typeof maybeShutdown.shutdown === 'function') {
+        await maybeShutdown.shutdown();
+      }
+    }
   }
 }

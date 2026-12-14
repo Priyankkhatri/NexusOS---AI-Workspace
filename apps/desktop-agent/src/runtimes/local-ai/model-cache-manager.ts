@@ -316,7 +316,10 @@ export class ModelCacheManager {
     // Check for symlink escape if file exists
     if (fs.existsSync(resolved)) {
       const realPath = fs.realpathSync(resolved);
-      if (!realPath.startsWith(normalizedBase + path.sep) && realPath !== normalizedBase) {
+      const realBase = fs.existsSync(normalizedBase)
+        ? fs.realpathSync(normalizedBase)
+        : normalizedBase;
+      if (!realPath.startsWith(realBase + path.sep) && realPath !== realBase) {
         throw new ModelCacheError(
           `Symlink escape blocked: target realpath '${realPath}' points outside base directory '${this.baseDir}'.`,
           'INVALID_PATH',

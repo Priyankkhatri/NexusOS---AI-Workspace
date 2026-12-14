@@ -14,6 +14,7 @@
     "@nexusos/contracts": "workspace:*",
     "@nexusos/identity": "workspace:*",
     "@nexusos/policy": "workspace:*",
+    "node-llama-cpp": "^3.22.4",
     "playwright": "^1.66.0",
     "zod": "3.24.2"
   },

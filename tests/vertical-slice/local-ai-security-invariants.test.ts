@@ -16,6 +16,10 @@ import {
   ModelRuntimeManager,
   HardwareDetector,
   ResourceGovernor,
+  CpuFallbackAdapter,
+  LlamaCppAdapter,
+  INativeEngineBackend,
+  ProviderAdapterFactory,
   PromptTemplateIsolationService,
   AgentOrchestrator,
   RuntimeRouter,
@@ -431,11 +435,63 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
         },
       ]);
       const detector = new HardwareDetector(mockSampler as any);
+      detector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: await mockSampler.sampleGpuAdapters(),
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
 
-      const governor = new ResourceGovernor(detector as any);
-      const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
+      const governor = new ResourceGovernor();
+      const adapterFactory = new ProviderAdapterFactory();
+      const mockBackend: INativeEngineBackend = {
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU fallback token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      };
+      adapterFactory.registerCustomAdapter('cpu_fallback', new CpuFallbackAdapter(mockBackend));
+      adapterFactory.registerCustomAdapter(
+        'llamacpp',
+        new LlamaCppAdapter('http://127.0.0.1:8080', mockBackend),
+      );
+      const mrm = new ModelRuntimeManager(
+        leaseBoundary,
+        tmpDir,
+        detector,
+        governor,
+        undefined,
+        adapterFactory,
+      );
       const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
       await runtime.initialize();
+      const w1 = Buffer.from('SEC_INV_GGUF_1', 'utf8');
+      const s1 = crypto.createHash('sha256').update(w1).digest('hex');
+      const p1 = path.join(tmpDir, 'models', 'qwen-2.5-coder-7b.gguf');
+      fs.writeFileSync(p1, w1);
+      mrm.modelCacheManager['catalog'].set('qwen-2.5-coder-7b', {
+        modelId: 'qwen-2.5-coder-7b',
+        name: 'Qwen 2.5 Coder 7B',
+        provider: 'llamacpp',
+        sha256: s1,
+        fileSizeBytes: w1.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: p1,
+        state: 'Installed',
+      });
 
       const validLease = createSignedLease();
 
@@ -443,6 +499,7 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
       const result = await runtime.execute({
         action: 'generate',
         modelId: 'qwen-2.5-coder-7b',
+        provider: 'llamacpp',
         prompt: 'Generate sort algorithm',
         allowCpuFallback: true,
         hardwareBudget: {
@@ -527,8 +584,18 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
         },
       ]);
       const detector = new HardwareDetector(mockSampler as any);
+      detector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: await mockSampler.sampleGpuAdapters(),
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
 
-      const governor = new ResourceGovernor(detector as any);
+      const governor = new ResourceGovernor();
       const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
       const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
       await runtime.initialize();
@@ -539,6 +606,7 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
       const result = await runtime.execute({
         action: 'generate',
         modelId: 'qwen-2.5-coder-7b',
+        provider: 'llamacpp',
         prompt: 'Generate code',
         allowCpuFallback: false,
         hardwareBudget: {
@@ -707,6 +775,48 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
     it('executes valid inference end-to-end through AgentOrchestrator', async () => {
       const runtime = new LocalAiRuntime(leaseBoundary, undefined, tmpDir);
       await runtime.initialize();
+      runtime.modelRuntimeManager.hardwareDetector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: [],
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
+      runtime.modelRuntimeManager.adapterFactory.registerCustomAdapter(
+        'cpu_fallback',
+        new CpuFallbackAdapter({
+          async *execute(request) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: 0,
+              text: 'Orchestrator native token',
+              tokenCount: 3,
+              isFinal: true,
+              finishReason: 'stop',
+              redacted: false,
+            };
+          },
+        }),
+      );
+      const wOrch = Buffer.from('ORCH_GGUF', 'utf8');
+      const sOrch = crypto.createHash('sha256').update(wOrch).digest('hex');
+      const pOrch = path.join(tmpDir, 'models', 'qwen-2.5-coder-7b.gguf');
+      fs.writeFileSync(pOrch, wOrch);
+      runtime.modelRuntimeManager.modelCacheManager['catalog'].set('qwen-2.5-coder-7b', {
+        modelId: 'qwen-2.5-coder-7b',
+        name: 'Qwen 2.5 Coder 7B',
+        provider: 'cpu_fallback',
+        sha256: sOrch,
+        fileSizeBytes: wOrch.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: pOrch,
+        state: 'Installed',
+      });
 
       const orchestrator = new AgentOrchestrator(
         { agentVersion: '0.1.0' } as any,
@@ -741,6 +851,7 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
         payload: {
           action: 'generate',
           modelId: 'qwen-2.5-coder-7b',
+          provider: 'cpu_fallback',
           prompt: 'Echo this message',
         },
       };
@@ -936,6 +1047,48 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
     it('respects cancellation signal during execution', async () => {
       const runtime = new LocalAiRuntime(leaseBoundary, undefined, tmpDir);
       await runtime.initialize();
+      runtime.modelRuntimeManager.hardwareDetector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: [],
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
+      runtime.modelRuntimeManager.adapterFactory.registerCustomAdapter(
+        'cpu_fallback',
+        new CpuFallbackAdapter({
+          async *execute(request, _m, _p, sig) {
+            yield {
+              requestId: request.requestId,
+              chunkIndex: 0,
+              text: '',
+              tokenCount: 0,
+              isFinal: true,
+              finishReason: sig?.aborted ? 'cancel' : 'stop',
+              redacted: false,
+            };
+          },
+        }),
+      );
+      const wCancel = Buffer.from('CANCEL_GGUF', 'utf8');
+      const sCancel = crypto.createHash('sha256').update(wCancel).digest('hex');
+      const pCancel = path.join(tmpDir, 'models', 'qwen-2.5-coder-7b.gguf');
+      fs.writeFileSync(pCancel, wCancel);
+      runtime.modelRuntimeManager.modelCacheManager['catalog'].set('qwen-2.5-coder-7b', {
+        modelId: 'qwen-2.5-coder-7b',
+        name: 'Qwen 2.5 Coder 7B',
+        provider: 'cpu_fallback',
+        sha256: sCancel,
+        fileSizeBytes: wCancel.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: pCancel,
+        state: 'Installed',
+      });
 
       const validLease = createSignedLease();
       const abortController = new AbortController();
@@ -944,6 +1097,7 @@ describe('Task 051 — Local AI Security Invariants (051-SEC-01 to 051-SEC-06) &
       const result = await runtime.execute({
         action: 'generate',
         modelId: 'qwen-2.5-coder-7b',
+        provider: 'cpu_fallback',
         prompt: 'Test prompt',
         leaseHeader: validLease,
         taskId: validLease.task_id,

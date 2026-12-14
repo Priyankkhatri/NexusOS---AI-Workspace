@@ -5,6 +5,7 @@ export * from './hardware-detector.js';
 export * from './resource-governor.js';
 export * from './model-cache-manager.js';
 export * from './provider-adapters.js';
+export * from './native-llama-engine.js';
 export * from './model-runtime-manager.js';
 export * from './prompt-isolation.js';
 export * from './vram-offloader.js';

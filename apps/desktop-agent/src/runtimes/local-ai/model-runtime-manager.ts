@@ -1,3 +1,5 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { ExecutionLeaseBoundary } from '../../permissions/lease-boundary.js';
 import { RedactionFilter } from '../../telemetry/redaction-filter.js';
 import { InferenceExecutionPlan } from '@nexusos/contracts';
@@ -6,14 +8,17 @@ import { ModelCacheManager } from './model-cache-manager.js';
 import { ProviderAdapterFactory } from './provider-adapters.js';
 import { ResourceGovernor } from './resource-governor.js';
 import { PromptTemplateIsolationService } from './prompt-isolation.js';
+import { inspectGgufMetadata } from './native-llama-engine.js';
 import {
   HardwareProfile,
+  INFERENCE_TIMEOUT_MS,
   InferenceRequest,
   InferenceRequestSchema,
   InferenceState,
   InferenceStreamChunk,
   MAX_OUTPUT_BYTES,
   MAX_OUTPUT_TOKENS,
+  ModelArtifact,
   ModelLifecycleState,
   ProviderType,
   ResourceReservation,
@@ -48,6 +53,7 @@ export class ModelRuntimeManager {
 
   private readonly loadedModelStates = new Map<string, ModelLifecycleState>();
   private readonly activeInferenceStates = new Map<string, InferenceState>();
+  private readonly inferenceTimeoutMs: number;
 
   constructor(
     private readonly leaseBoundary: ExecutionLeaseBoundary,
@@ -58,6 +64,7 @@ export class ModelRuntimeManager {
     customAdapterFactory?: ProviderAdapterFactory,
     customRedactionFilter?: RedactionFilter,
     customPromptIsolation?: PromptTemplateIsolationService,
+    inferenceTimeoutMs = INFERENCE_TIMEOUT_MS,
   ) {
     this.hardwareDetector = customHardwareDetector ?? new HardwareDetector();
     this.resourceGovernor = customResourceGovernor ?? new ResourceGovernor();
@@ -65,6 +72,7 @@ export class ModelRuntimeManager {
     this.adapterFactory = customAdapterFactory ?? new ProviderAdapterFactory();
     this.redactionFilter = customRedactionFilter ?? new RedactionFilter();
     this.promptIsolationService = customPromptIsolation ?? new PromptTemplateIsolationService();
+    this.inferenceTimeoutMs = inferenceTimeoutMs;
   }
 
   public async initialize(): Promise<void> {
@@ -94,6 +102,201 @@ export class ModelRuntimeManager {
     this.loadedModelStates.set(modelId, targetState);
   }
 
+  private async validateRequestLease(validatedRequest: InferenceRequest): Promise<void> {
+    if (!validatedRequest.leaseHeader) {
+      this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+      throw new ModelRuntimeError(
+        `Lease re-validation failed for request '${validatedRequest.requestId}': missing required ExecutionLeaseHeader.`,
+        'LEASE_DENIED',
+      );
+    }
+
+    if (!validatedRequest.tenantId || validatedRequest.tenantId === 'default-tenant') {
+      this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+      throw new ModelRuntimeError(
+        `Lease re-validation failed for request '${validatedRequest.requestId}': explicit tenantId is required.`,
+        'LEASE_DENIED',
+      );
+    }
+
+    try {
+      const leaseDecision = await this.leaseBoundary.validateLease(
+        validatedRequest.leaseHeader as never,
+      );
+      const isValid =
+        typeof leaseDecision === 'boolean'
+          ? leaseDecision
+          : Boolean(leaseDecision && (leaseDecision as { valid?: boolean }).valid);
+
+      if (!isValid) {
+        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+        const reason =
+          typeof leaseDecision === 'object' && leaseDecision !== null && 'reason' in leaseDecision
+            ? (leaseDecision as { reason?: string }).reason
+            : 'Model dispatch rejected.';
+        throw new ModelRuntimeError(
+          `Lease re-validation failed for request '${validatedRequest.requestId}'. ${reason}`,
+          'LEASE_DENIED',
+        );
+      }
+
+      const leaseObj =
+        typeof leaseDecision === 'object' && leaseDecision !== null && 'lease' in leaseDecision
+          ? (
+              leaseDecision as {
+                lease?: {
+                  tenant_id?: string;
+                  tenantId?: string;
+                  workspace_id?: string;
+                  workspaceId?: string;
+                  scopes?: string[];
+                };
+              }
+            ).lease
+          : (validatedRequest.leaseHeader as
+              | {
+                  tenant_id?: string;
+                  tenantId?: string;
+                  workspace_id?: string;
+                  workspaceId?: string;
+                  scopes?: string[];
+                }
+              | undefined);
+
+      const leaseTenant = leaseObj?.tenant_id ?? leaseObj?.tenantId;
+      if (leaseTenant && validatedRequest.tenantId !== leaseTenant) {
+        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+        throw new ModelRuntimeError(
+          `Lease re-validation failed for request '${validatedRequest.requestId}': tenant mismatch (${validatedRequest.tenantId} !== ${leaseTenant})`,
+          'LEASE_DENIED',
+        );
+      }
+
+      const leaseWorkspace = leaseObj?.workspace_id ?? leaseObj?.workspaceId;
+      if (
+        validatedRequest.workspaceId &&
+        leaseWorkspace &&
+        validatedRequest.workspaceId !== leaseWorkspace
+      ) {
+        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+        throw new ModelRuntimeError(
+          `Lease re-validation failed for request '${validatedRequest.requestId}': workspace mismatch (${validatedRequest.workspaceId} !== ${leaseWorkspace})`,
+          'LEASE_DENIED',
+        );
+      }
+
+      const scopes = Array.isArray(leaseObj?.scopes) ? leaseObj.scopes : [];
+      const hasScope =
+        scopes.includes('*') ||
+        scopes.includes('admin') ||
+        scopes.includes('ai:write') ||
+        scopes.includes('ai:inference') ||
+        scopes.includes('local_ai:execute');
+      if (!hasScope) {
+        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+        throw new ModelRuntimeError(
+          `Lease re-validation failed for request '${validatedRequest.requestId}': missing required 'ai:inference' or 'ai:write' scope`,
+          'LEASE_DENIED',
+        );
+      }
+    } catch (err) {
+      if (err instanceof ModelRuntimeError) {
+        throw err;
+      }
+      this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
+      throw new ModelRuntimeError(
+        `Lease re-validation error: ${err instanceof Error ? err.message : String(err)}`,
+        'LEASE_DENIED',
+      );
+    }
+  }
+
+  private async verifyModelBeforeNativeLoad(
+    provider: ProviderType,
+    modelId: string,
+    cachedModel: ModelArtifact | undefined,
+  ): Promise<void> {
+    const isNativeLocalProvider =
+      provider === 'llamacpp' || provider === 'cpu_fallback' || provider === 'onnx';
+    if (!isNativeLocalProvider && !cachedModel) {
+      return;
+    }
+
+    if (!cachedModel) {
+      throw new ModelRuntimeError(
+        `Model '${modelId}' is not registered in ModelCacheManager for native provider '${provider}'.`,
+        'MODEL_NOT_FOUND',
+      );
+    }
+
+    let safePath: string;
+    try {
+      safePath = this.modelCacheManager.resolveSafePath(cachedModel.storagePath);
+    } catch (err) {
+      throw new ModelRuntimeError(
+        `Model path verification failed for '${modelId}': ${err instanceof Error ? err.message : String(err)}`,
+        'ADMISSION_DENIED',
+      );
+    }
+
+    if (!fs.existsSync(safePath)) {
+      throw new ModelRuntimeError(
+        `Verified model artifact '${modelId}' missing on disk at '${safePath}'.`,
+        'MODEL_NOT_FOUND',
+      );
+    }
+
+    const actualHash = await new Promise<string>((resolve, reject) => {
+      const hash = crypto.createHash('sha256');
+      const stream = fs.createReadStream(safePath);
+      stream.on('data', (chunk: Buffer | string) => hash.update(chunk));
+      stream.on('end', () => resolve(hash.digest('hex')));
+      stream.on('error', (err) => reject(err));
+    });
+
+    if (actualHash.toLowerCase() !== cachedModel.sha256.toLowerCase()) {
+      this.transitionModelState(modelId, 'Quarantined');
+      throw new ModelRuntimeError(
+        `Model integrity verification failed for '${modelId}': SHA-256 mismatch (expected ${cachedModel.sha256}, got ${actualHash}).`,
+        'ADMISSION_DENIED',
+      );
+    }
+  }
+
+  private createInferenceAbortScope(externalSignal?: AbortSignal): {
+    signal: AbortSignal;
+    wasTimedOut: () => boolean;
+    cleanup: () => void;
+  } {
+    const controller = new AbortController();
+    let timedOut = false;
+
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        controller.abort();
+      } else {
+        externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+      }
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.inferenceTimeoutMs);
+
+    return {
+      signal: controller.signal,
+      wasTimedOut: () => timedOut,
+      cleanup: () => {
+        clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener('abort', onExternalAbort);
+        }
+      },
+    };
+  }
+
   /**
    * Executes a local model inference request with streaming tokens.
    */
@@ -113,72 +316,8 @@ export class ModelRuntimeManager {
 
     this.activeInferenceStates.set(validatedRequest.requestId, 'Admitting');
 
-    // 2. Re-validate execution lease authority immediately before model dispatch
-    if (validatedRequest.leaseHeader) {
-      try {
-        const leaseDecision = await this.leaseBoundary.validateLease(
-          validatedRequest.leaseHeader as never,
-        );
-        const isValid =
-          typeof leaseDecision === 'boolean'
-            ? leaseDecision
-            : Boolean(leaseDecision && (leaseDecision as { valid?: boolean }).valid);
-
-        if (!isValid) {
-          this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-          const reason =
-            typeof leaseDecision === 'object' && leaseDecision !== null && 'reason' in leaseDecision
-              ? (leaseDecision as { reason?: string }).reason
-              : 'Model dispatch rejected.';
-          throw new ModelRuntimeError(
-            `Lease re-validation failed for request '${validatedRequest.requestId}'. ${reason}`,
-            'LEASE_DENIED',
-          );
-        }
-
-        const leaseObj =
-          typeof leaseDecision === 'object' && leaseDecision !== null && 'lease' in leaseDecision
-            ? (leaseDecision as { lease?: { tenant_id?: string; scopes?: string[] } }).lease
-            : (validatedRequest.leaseHeader as
-                | { tenant_id?: string; scopes?: string[] }
-                | undefined);
-
-        if (
-          validatedRequest.tenantId &&
-          leaseObj?.tenant_id &&
-          validatedRequest.tenantId !== leaseObj.tenant_id
-        ) {
-          this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-          throw new ModelRuntimeError(
-            `Lease re-validation failed for request '${validatedRequest.requestId}': tenant mismatch (${validatedRequest.tenantId} !== ${leaseObj.tenant_id})`,
-            'LEASE_DENIED',
-          );
-        }
-
-        const scopes = Array.isArray(leaseObj?.scopes) ? leaseObj.scopes : [];
-        if (scopes.length > 0) {
-          const hasScope =
-            scopes.includes('*') ||
-            scopes.includes('admin') ||
-            scopes.includes('ai:write') ||
-            scopes.includes('ai:inference') ||
-            scopes.includes('local_ai:execute');
-          if (!hasScope) {
-            this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-            throw new ModelRuntimeError(
-              `Lease re-validation failed for request '${validatedRequest.requestId}': missing required 'ai:inference' or 'ai:write' scope`,
-              'LEASE_DENIED',
-            );
-          }
-        }
-      } catch (err) {
-        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-        throw new ModelRuntimeError(
-          `Lease re-validation error: ${err instanceof Error ? err.message : String(err)}`,
-          'LEASE_DENIED',
-        );
-      }
-    }
+    // 2. Mandatory lease & tenant re-validation immediately before model dispatch
+    await this.validateRequestLease(validatedRequest);
 
     // 3. Obtain Hardware Profile & reserve capacity in ResourceGovernor
     let hardware: HardwareProfile;
@@ -205,6 +344,14 @@ export class ModelRuntimeManager {
     };
 
     const cachedModel = this.modelCacheManager.getModel(validatedRequest.modelId);
+    if (cachedModel && cachedModel.format === 'gguf' && !isolatedRequest.executionPlan) {
+      const ggufMeta = await inspectGgufMetadata(cachedModel.storagePath);
+      if (ggufMeta.totalLayers && ggufMeta.totalLayers > 0) {
+        (cachedModel as ModelArtifact & { totalLayers?: number }).totalLayers =
+          ggufMeta.totalLayers;
+      }
+    }
+
     let reservation: ResourceReservation;
     try {
       reservation = await this.resourceGovernor.reserve(isolatedRequest, hardware, cachedModel);
@@ -216,27 +363,42 @@ export class ModelRuntimeManager {
       );
     }
 
-    // 5. Dispatch to provider adapter (route to cpu_fallback if governor selected fallback)
+    // 5. Verify model integrity immediately before native loading & dispatch
     this.activeInferenceStates.set(validatedRequest.requestId, 'LoadingModel');
     const effectiveProvider: ProviderType = reservation.cpuFallback
       ? 'cpu_fallback'
       : validatedRequest.provider;
     const adapter = this.adapterFactory.getAdapter(effectiveProvider);
-
-    isolatedRequest.executionPlan = reservation.executionPlan;
-    if (cachedModel) {
-      this.modelCacheManager.markModelActive(cachedModel.modelId);
-      this.transitionModelState(cachedModel.modelId, 'Ready');
-      await adapter.loadModel(cachedModel, reservation.executionPlan);
-    }
-
-    this.activeInferenceStates.set(validatedRequest.requestId, 'Generating');
-
-    let totalTokens = 0;
-    let totalBytes = 0;
+    const abortScope = this.createInferenceAbortScope(signal);
 
     try {
-      for await (const chunk of adapter.generateStream(isolatedRequest, signal)) {
+      await this.verifyModelBeforeNativeLoad(
+        effectiveProvider,
+        validatedRequest.modelId,
+        cachedModel,
+      );
+
+      isolatedRequest.executionPlan = reservation.executionPlan;
+      if (cachedModel) {
+        this.modelCacheManager.markModelActive(cachedModel.modelId);
+        this.transitionModelState(cachedModel.modelId, 'Ready');
+        await adapter.loadModel(cachedModel, reservation.executionPlan);
+      }
+
+      this.activeInferenceStates.set(validatedRequest.requestId, 'Generating');
+
+      let totalTokens = 0;
+      let totalBytes = 0;
+
+      for await (const chunk of adapter.generateStream(isolatedRequest, abortScope.signal)) {
+        if (abortScope.wasTimedOut()) {
+          this.activeInferenceStates.set(validatedRequest.requestId, 'Failed');
+          throw new ModelRuntimeError(
+            `Inference request '${validatedRequest.requestId}' timed out after ${this.inferenceTimeoutMs}ms.`,
+            'INFERENCE_FAILED',
+          );
+        }
+
         if (signal?.aborted) {
           this.activeInferenceStates.set(validatedRequest.requestId, 'Canceled');
           yield {
@@ -281,13 +443,16 @@ export class ModelRuntimeManager {
         }
       }
     } catch (err) {
+      if (err instanceof ModelRuntimeError) {
+        throw err;
+      }
       this.activeInferenceStates.set(validatedRequest.requestId, 'Failed');
       throw new ModelRuntimeError(
         `Model generation error: ${err instanceof Error ? err.message : String(err)}`,
         'INFERENCE_FAILED',
       );
     } finally {
-      // Transactional cleanup: release reservation & mark model inactive
+      abortScope.cleanup();
       this.resourceGovernor.release(reservation);
       if (cachedModel) {
         this.modelCacheManager.markModelInactive(cachedModel.modelId);
@@ -328,71 +493,7 @@ export class ModelRuntimeManager {
     const validatedRequest = InferenceRequestSchema.parse(request) as InferenceRequest;
     this.activeInferenceStates.set(validatedRequest.requestId, 'Admitting');
 
-    if (validatedRequest.leaseHeader) {
-      try {
-        const leaseDecision = await this.leaseBoundary.validateLease(
-          validatedRequest.leaseHeader as never,
-        );
-        const isValid =
-          typeof leaseDecision === 'boolean'
-            ? leaseDecision
-            : Boolean(leaseDecision && (leaseDecision as { valid?: boolean }).valid);
-
-        if (!isValid) {
-          this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-          const reason =
-            typeof leaseDecision === 'object' && leaseDecision !== null && 'reason' in leaseDecision
-              ? (leaseDecision as { reason?: string }).reason
-              : 'Model dispatch rejected.';
-          throw new ModelRuntimeError(
-            `Lease re-validation failed for request '${validatedRequest.requestId}'. ${reason}`,
-            'LEASE_DENIED',
-          );
-        }
-
-        const leaseObj =
-          typeof leaseDecision === 'object' && leaseDecision !== null && 'lease' in leaseDecision
-            ? (leaseDecision as { lease?: { tenant_id?: string; scopes?: string[] } }).lease
-            : (validatedRequest.leaseHeader as
-                | { tenant_id?: string; scopes?: string[] }
-                | undefined);
-
-        if (
-          validatedRequest.tenantId &&
-          leaseObj?.tenant_id &&
-          validatedRequest.tenantId !== leaseObj.tenant_id
-        ) {
-          this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-          throw new ModelRuntimeError(
-            `Lease re-validation failed for request '${validatedRequest.requestId}': tenant mismatch (${validatedRequest.tenantId} !== ${leaseObj.tenant_id})`,
-            'LEASE_DENIED',
-          );
-        }
-
-        const scopes = Array.isArray(leaseObj?.scopes) ? leaseObj.scopes : [];
-        if (scopes.length > 0) {
-          const hasScope =
-            scopes.includes('*') ||
-            scopes.includes('admin') ||
-            scopes.includes('ai:write') ||
-            scopes.includes('ai:inference') ||
-            scopes.includes('local_ai:execute');
-          if (!hasScope) {
-            this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-            throw new ModelRuntimeError(
-              `Lease re-validation failed for request '${validatedRequest.requestId}': missing required 'ai:inference' or 'ai:write' scope`,
-              'LEASE_DENIED',
-            );
-          }
-        }
-      } catch (err) {
-        this.activeInferenceStates.set(validatedRequest.requestId, 'Denied');
-        throw new ModelRuntimeError(
-          `Lease re-validation error: ${err instanceof Error ? err.message : String(err)}`,
-          'LEASE_DENIED',
-        );
-      }
-    }
+    await this.validateRequestLease(validatedRequest);
 
     let hardware: HardwareProfile;
     try {
@@ -417,6 +518,14 @@ export class ModelRuntimeManager {
     };
 
     const cachedModel = this.modelCacheManager.getModel(validatedRequest.modelId);
+    if (cachedModel && cachedModel.format === 'gguf' && !isolatedRequest.executionPlan) {
+      const ggufMeta = await inspectGgufMetadata(cachedModel.storagePath);
+      if (ggufMeta.totalLayers && ggufMeta.totalLayers > 0) {
+        (cachedModel as ModelArtifact & { totalLayers?: number }).totalLayers =
+          ggufMeta.totalLayers;
+      }
+    }
+
     let reservation: ResourceReservation;
     try {
       reservation = await this.resourceGovernor.reserve(isolatedRequest, hardware, cachedModel);
@@ -432,15 +541,7 @@ export class ModelRuntimeManager {
       ? 'cpu_fallback'
       : validatedRequest.provider;
     const adapter = this.adapterFactory.getAdapter(effectiveProvider);
-
-    isolatedRequest.executionPlan = reservation.executionPlan;
-    if (cachedModel) {
-      this.modelCacheManager.markModelActive(cachedModel.modelId);
-      this.transitionModelState(cachedModel.modelId, 'Ready');
-      await adapter.loadModel(cachedModel, reservation.executionPlan);
-    }
-
-    this.activeInferenceStates.set(validatedRequest.requestId, 'Generating');
+    const abortScope = this.createInferenceAbortScope(signal);
 
     let fullContent = '';
     let totalTokens = 0;
@@ -449,7 +550,30 @@ export class ModelRuntimeManager {
     let wasRedacted = false;
 
     try {
-      for await (const chunk of adapter.generateStream(isolatedRequest, signal)) {
+      await this.verifyModelBeforeNativeLoad(
+        effectiveProvider,
+        validatedRequest.modelId,
+        cachedModel,
+      );
+
+      isolatedRequest.executionPlan = reservation.executionPlan;
+      if (cachedModel) {
+        this.modelCacheManager.markModelActive(cachedModel.modelId);
+        this.transitionModelState(cachedModel.modelId, 'Ready');
+        await adapter.loadModel(cachedModel, reservation.executionPlan);
+      }
+
+      this.activeInferenceStates.set(validatedRequest.requestId, 'Generating');
+
+      for await (const chunk of adapter.generateStream(isolatedRequest, abortScope.signal)) {
+        if (abortScope.wasTimedOut()) {
+          this.activeInferenceStates.set(validatedRequest.requestId, 'Failed');
+          throw new ModelRuntimeError(
+            `Inference request '${validatedRequest.requestId}' timed out after ${this.inferenceTimeoutMs}ms.`,
+            'INFERENCE_FAILED',
+          );
+        }
+
         if (signal?.aborted) {
           this.activeInferenceStates.set(validatedRequest.requestId, 'Canceled');
           finishReason = 'cancel';
@@ -479,12 +603,16 @@ export class ModelRuntimeManager {
         }
       }
     } catch (err) {
+      if (err instanceof ModelRuntimeError) {
+        throw err;
+      }
       this.activeInferenceStates.set(validatedRequest.requestId, 'Failed');
       throw new ModelRuntimeError(
         `Model generation error: ${err instanceof Error ? err.message : String(err)}`,
         'INFERENCE_FAILED',
       );
     } finally {
+      abortScope.cleanup();
       this.resourceGovernor.release(reservation);
       if (cachedModel) {
         this.modelCacheManager.markModelInactive(cachedModel.modelId);
@@ -536,6 +664,7 @@ export class ModelRuntimeManager {
       }
     }
 
+    await this.adapterFactory.shutdown?.();
     this.resourceGovernor.reset();
     this.loadedModelStates.clear();
     this.activeInferenceStates.clear();

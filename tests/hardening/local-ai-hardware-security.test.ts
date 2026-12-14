@@ -22,6 +22,9 @@ import {
   ModelCacheManager,
   LlamaCppAdapter,
   OnnxAdapter,
+  CpuFallbackAdapter,
+  INativeEngineBackend,
+  ProviderAdapterFactory,
   validateLoopbackEndpoint,
   ExecutionLeaseBoundary,
 } from '@nexusos/desktop-agent';
@@ -268,10 +271,63 @@ describe('Task 061 — Local AI Hardware & Native Security Hardening (061-SEC-01
         },
       ]);
       const detector = new HardwareDetector(sampler as any);
-      const governor = new ResourceGovernor(detector as any);
-      const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
+      detector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: await sampler.sampleGpuAdapters(),
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
+      const governor = new ResourceGovernor();
+      const adapterFactory = new ProviderAdapterFactory();
+      const mockBackend: INativeEngineBackend = {
+        async *execute(request) {
+          yield {
+            requestId: request.requestId,
+            chunkIndex: 0,
+            text: 'CPU fallback token',
+            tokenCount: 3,
+            isFinal: true,
+            finishReason: 'stop',
+            redacted: false,
+          };
+        },
+      };
+      adapterFactory.registerCustomAdapter('cpu_fallback', new CpuFallbackAdapter(mockBackend));
+      adapterFactory.registerCustomAdapter(
+        'llamacpp',
+        new LlamaCppAdapter('http://127.0.0.1:8080', mockBackend),
+      );
+      const mrm = new ModelRuntimeManager(
+        leaseBoundary,
+        tmpDir,
+        detector,
+        governor,
+        undefined,
+        adapterFactory,
+      );
       const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
       await runtime.initialize();
+
+      const weights = Buffer.from('QWEN_TEST_GGUF', 'utf8');
+      const sha = crypto.createHash('sha256').update(weights).digest('hex');
+      const modelPath = path.join(tmpDir, 'models', 'qwen-2.5-coder-7b.gguf');
+      fs.writeFileSync(modelPath, weights);
+      mrm.modelCacheManager['catalog'].set('qwen-2.5-coder-7b', {
+        modelId: 'qwen-2.5-coder-7b',
+        name: 'Qwen 2.5 Coder 7B',
+        provider: 'llamacpp',
+        sha256: sha,
+        fileSizeBytes: weights.length,
+        format: 'gguf',
+        quantization: 'Q4_K_M',
+        contextWindowTokens: 2048,
+        storagePath: modelPath,
+        state: 'Installed',
+      });
 
       const lease = createSignedLease();
 
@@ -279,6 +335,7 @@ describe('Task 061 — Local AI Hardware & Native Security Hardening (061-SEC-01
       const result = await runtime.execute({
         action: 'generate',
         modelId: 'qwen-2.5-coder-7b',
+        provider: 'llamacpp',
         prompt: 'test prompt',
         allowCpuFallback: true,
         hardwareBudget: {
@@ -311,7 +368,17 @@ describe('Task 061 — Local AI Hardware & Native Security Hardening (061-SEC-01
         },
       ]);
       const detector = new HardwareDetector(sampler as any);
-      const governor = new ResourceGovernor(detector as any);
+      detector.getProfile = async () => ({
+        cpuArch: 'x64',
+        cpuCores: 8,
+        totalRamBytes: 16 * 1024 * 1024 * 1024,
+        freeRamBytes: 12 * 1024 * 1024 * 1024,
+        gpuAdapters: await sampler.sampleGpuAdapters(),
+        hasNpu: false,
+        thermalState: 'normal',
+        sampledAt: Date.now(),
+      });
+      const governor = new ResourceGovernor();
       const mrm = new ModelRuntimeManager(leaseBoundary, tmpDir, detector, governor);
       const runtime = new LocalAiRuntime(leaseBoundary, mrm, tmpDir);
       await runtime.initialize();
@@ -321,6 +388,7 @@ describe('Task 061 — Local AI Hardware & Native Security Hardening (061-SEC-01
       const result = await runtime.execute({
         action: 'generate',
         modelId: 'qwen-2.5-coder-7b',
+        provider: 'llamacpp',
         prompt: 'test prompt',
         allowCpuFallback: false,
         hardwareBudget: {
